@@ -32,7 +32,7 @@ import json
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import click
 from rich import box
@@ -54,6 +54,9 @@ from .config import (
     get_upload_retries,
 )
 from .constants import CATEGORY_NAMES, FOLDER_CATEGORIES
+
+if TYPE_CHECKING:
+    from .vault import Vault, VaultRegistry
 
 console = Console()
 err_console = Console(stderr=True)
@@ -98,9 +101,14 @@ def _safe_int(value: Any) -> int:
 
 
 def _item_json(item: dict) -> dict:
-    """Normalise a raw Degoo item dict to a clean JSON-safe structure."""
+    """Normalise a raw Degoo item dict to a clean JSON-safe structure.
+
+    Vault-decorated items surface the *logical* name in ``name`` and expose
+    the stored form plus vault metadata separately.  ``size_bytes`` always
+    reflects stored (encrypted, +32 B) bytes for vault files.
+    """
     cat = item.get("Category", 0)
-    return {
+    data = {
         "id": str(item.get("ID", "")),
         "name": item.get("Name", ""),
         "category": cat,
@@ -116,6 +124,17 @@ def _item_json(item: dict) -> dict:
         "thumbnail_url": item.get("ThumbnailURL") or None,
         "in_recycle_bin": item.get("IsInRecycleBin", False),
     }
+    if "_StoredName" in item:
+        data["stored_name"] = item["_StoredName"]
+        data["vault"] = {
+            "root": item.get("_VaultRoot"),
+            "size_note": "size_bytes is encrypted (stored) bytes",
+        }
+    if item.get("_LogicalPath"):
+        data["logical_path"] = item["_LogicalPath"]
+    if item.get("_VaultStatus"):
+        data["vault_status"] = item["_VaultStatus"]
+    return data
 
 
 _OUTPUT_OPTION = click.option(
@@ -142,13 +161,20 @@ def _collect_tree_flat(
     max_depth: int,
     current_depth: int,
     limit: int,
+    _vault: Optional["Vault"] = None,
 ) -> tuple[list, bool]:
     """Recursively collect all items under parent_id as a flat list with full paths.
 
     Returns ``(items, incomplete)`` where *incomplete* is True if any API error
     was encountered while walking sub-folders (results may be partial), or if
     a folder's child list was truncated at *limit* (more items may exist).
+
+    When *_vault* is set, *parent_path* is a logical path and children are
+    shown with logical names (foreign/corrupt entries keep raw names and are
+    walked without vault context).
     """
+    from .vault import decorate_child
+
     if current_depth >= max_depth:
         return [], False
     try:
@@ -160,13 +186,20 @@ def _collect_tree_flat(
     # that were silently dropped — flag the whole tree as potentially incomplete.
     incomplete = len(children) >= limit
     for child in children:
+        if _vault is not None:
+            child, status = decorate_child(_vault_registry(), _vault, child, parent_path)
+            child_vault = _vault if status == "ok" else None
+        else:
+            child_vault = None
         child_path = parent_path.rstrip("/") + "/" + child.get("Name", "")
         entry = _item_json(child)
         entry["path"] = child_path
         result.append(entry)
         child_id = str(child.get("ID") or "")
         if child.get("Category", 0) in FOLDER_CATEGORIES and child_id:
-            sub, sub_incomplete = _collect_tree_flat(client, child_id, child_path, max_depth, current_depth + 1, limit)
+            sub, sub_incomplete = _collect_tree_flat(
+                client, child_id, child_path, max_depth, current_depth + 1, limit, _vault=child_vault
+            )
             result.extend(sub)
             if sub_incomplete:
                 incomplete = True
@@ -713,9 +746,17 @@ def cd(path: str):
         console.print("[green]✓[/green] Now at  /")
         return
 
+    from . import vault as _vault_mod
+
+    registry = _vault_registry()
+    abs_path = path if path.startswith("/") else _to_absolute(path)
+    norm = "/" + abs_path.strip("/")
     try:
-        item = client.resolve_path(path)
-    except DegooAPIError as e:
+        if registry and registry.find(norm):
+            item = _vault_mod.resolve_logical(client, registry, norm)
+        else:
+            item = client.resolve_path(path)
+    except (DegooAPIError, _vault_mod.VaultError) as e:
         _err(e)
         raise SystemExit(1)
     if item is None:
@@ -728,8 +769,7 @@ def cd(path: str):
         _err(f"Not a directory: {path}")
         raise SystemExit(1)
 
-    # Normalise the stored path
-    norm = "/" + path.strip("/")
+    # Normalise the stored path (logical path inside vaults)
     _save_cwd(norm)
     console.print(f"[green]✓[/green] Now at  {norm}")
 
@@ -786,21 +826,44 @@ def ls(
       cligoo ls -d 2             # show 2 levels of subtree
       cligoo ls /iPhone -d 3 -l  # long + subtree
     """
+    from . import vault as _vault_mod
+    from .vault import decorate_child, present_name
+
     client = _client()
+    registry = _vault_registry()
 
     # Use cwd if no path given
     if path is None:
         path = _load_cwd()
 
     # Resolve path to ID
+    vault_here: Optional["Vault"] = None
     if path == "/" or path == "0":
         parent_id = "0"
         display_path = "/"
     else:
-        item = client.resolve_path(path)
-        if item is None:
-            _err(f"Path not found: {path}")
-            raise SystemExit(1)
+        abs_path = _to_absolute(path)
+        match = registry.find(abs_path) if registry else None
+        if match is not None:
+            vault, rel = match
+            try:
+                item = _vault_mod.resolve_logical(client, registry, abs_path)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            if item is None:
+                _err(f"Path not found: {path}")
+                raise SystemExit(1)
+            display_path = vault.remote + "".join("/" + c for c in rel)
+            if rel:
+                item = _vault_mod.decorate_item(item, vault, rel[-1], display_path)
+            vault_here = vault
+        else:
+            item = client.resolve_path(abs_path)
+            if item is None:
+                _err(f"Path not found: {path}")
+                raise SystemExit(1)
+            display_path = "/" + abs_path.strip("/")
         if item.get("URL"):
             # Item has a download URL — it's a real file, not a directory.
             if _want_json(output_format):
@@ -809,24 +872,30 @@ def ls(
             _print_item_detail(item)
             return
         parent_id = str(item["ID"])
-        display_path = "/" + path.strip("/")
 
     # ── Effective depth (--recursive overrides depth default of 0) ───────────
     effective_depth = 99 if (recursive and depth == 0) else depth
 
     # JSON + recursive: walk the tree directly; skip the flat list_dir call
     if _want_json(output_format) and effective_depth > 0:
-        all_items, incomplete = _collect_tree_flat(client, parent_id, display_path, effective_depth, 0, limit)
+        all_items, incomplete = _collect_tree_flat(
+            client, parent_id, display_path, effective_depth, 0, limit, _vault=vault_here
+        )
         console.print(
             _json_output({"path": display_path, "items": all_items, "count": len(all_items), "incomplete": incomplete})
         )
         return
 
     try:
-        items = client.list_dir(parent_id, limit=limit)
+        raw_items = client.list_dir(parent_id, limit=limit)
     except DegooAPIError as e:
         _err(e)
         raise SystemExit(1)
+
+    if vault_here is not None:
+        items = [decorate_child(registry, vault_here, it, display_path)[0] for it in raw_items]
+    else:
+        items = raw_items
 
     # ── Sorting ──────────────────────────────────────────────────────────────
     if sort_by == "size":
@@ -854,7 +923,7 @@ def ls(
         )
         return
 
-    console.print(f"[dim]{display_path}[/dim]")
+    console.print(f"[dim]{_esc(display_path)}[/dim]")
 
     if not items:
         console.print("[dim]  (empty)[/dim]")
@@ -862,8 +931,18 @@ def ls(
 
     if effective_depth > 0:
         # Tree mode integrated into ls
-        tree = RichTree(f"📁 [bold]{display_path}[/bold]")
-        _build_tree(client, tree, parent_id, effective_depth, current_depth=0, long=long, limit=limit)
+        tree = RichTree(f"📁 [bold]{_esc(display_path)}[/bold]")
+        _build_tree(
+            client,
+            tree,
+            parent_id,
+            effective_depth,
+            current_depth=0,
+            long=long,
+            limit=limit,
+            _vault=vault_here,
+            _rel_path=display_path,
+        )
         console.print(tree)
     elif long:
         table = Table(box=box.SIMPLE_HEAVY)
@@ -878,10 +957,12 @@ def ls(
             cat = it.get("Category", 0)
             icon = _category_icon(cat)
             name_style = "bold cyan" if cat in FOLDER_CATEGORIES else ""
+            raw_name = present_name(it) if vault_here is not None else it.get("Name", "?")
+            shown = _esc(raw_name) if vault_here is not None else raw_name
             table.add_row(
                 str(it.get("ID", "")),
                 icon,
-                f"[{name_style}]{it.get('Name', '?')}[/{name_style}]" if name_style else it.get("Name", "?"),
+                f"[{name_style}]{shown}[/{name_style}]" if name_style else shown,
                 _humanize_size(it.get("Size")) if cat not in FOLDER_CATEGORIES else "—",
                 _format_time(it.get("LastModificationTime")),
                 CATEGORY_NAMES.get(cat, str(cat)),
@@ -891,7 +972,8 @@ def ls(
         for it in items:
             cat = it.get("Category", 0)
             icon = _category_icon(cat)
-            name = it.get("Name", "?")
+            raw_name = present_name(it) if vault_here is not None else it.get("Name", "?")
+            name = _esc(raw_name) if vault_here is not None else raw_name
             if cat in FOLDER_CATEGORIES:
                 console.print(f"  {icon} [bold cyan]{name}/[/bold cyan]")
             else:
@@ -911,34 +993,66 @@ def tree(path: Optional[str], depth: int, limit: int, output_format: Optional[st
 
     If PATH is omitted the current working directory is used.
     """
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
 
     if path is None:
         path = _load_cwd()
 
+    vault_here: Optional["Vault"] = None
     if path == "/" or path == "0":
         parent_id = "0"
         root_name = "/"
+        root_path = "/"
     else:
-        item = client.resolve_path(path)
-        if item is None:
-            _err(f"Path not found: {path}")
-            raise SystemExit(1)
-        parent_id = str(item["ID"])
-        root_name = item.get("Name", path)
+        abs_path = _to_absolute(path)
+        match = registry.find(abs_path) if registry else None
+        if match is not None:
+            vault, rel = match
+            try:
+                item = _vault_mod.resolve_logical(client, registry, abs_path)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            if item is None:
+                _err(f"Path not found: {path}")
+                raise SystemExit(1)
+            parent_id = str(item["ID"])
+            root_path = vault.remote + "".join("/" + c for c in rel)
+            root_name = rel[-1] if rel else vault.remote
+            vault_here = vault
+        else:
+            item = client.resolve_path(abs_path)
+            if item is None:
+                _err(f"Path not found: {path}")
+                raise SystemExit(1)
+            parent_id = str(item["ID"])
+            root_name = item.get("Name", path)
+            # Use the full requested path as prefix so item paths are absolute
+            # (e.g. /Web/Photos/img.jpg not /Photos/img.jpg).
+            root_path = "/" + abs_path.strip("/")
 
     if _want_json(output_format):
-        # Use the full requested path as prefix so item paths are absolute
-        # (e.g. /Web/Photos/img.jpg not /Photos/img.jpg).
-        root_path = "/" if (path is None or path in ("/", "0")) else "/" + path.strip("/")
-        items_flat, incomplete = _collect_tree_flat(client, parent_id, root_path, depth, 0, limit)
+        items_flat, incomplete = _collect_tree_flat(client, parent_id, root_path, depth, 0, limit, _vault=vault_here)
         console.print(
             _json_output({"root": root_name, "items": items_flat, "count": len(items_flat), "incomplete": incomplete})
         )
         return
 
-    rich_tree = RichTree(f"📁 [bold]{root_name}[/bold]")
-    _build_tree(client, rich_tree, parent_id, depth, current_depth=0, long=False, limit=limit)
+    rich_tree = RichTree(f"📁 [bold]{_esc(root_name) if vault_here else root_name}[/bold]")
+    _build_tree(
+        client,
+        rich_tree,
+        parent_id,
+        depth,
+        current_depth=0,
+        long=False,
+        limit=limit,
+        _vault=vault_here,
+        _rel_path=root_path,
+    )
     console.print(rich_tree)
 
 
@@ -950,6 +1064,8 @@ def _build_tree(
     current_depth: int,
     long: bool = False,
     limit: int = 200,
+    _vault: Optional["Vault"] = None,
+    _rel_path: str = "",
 ):
     if current_depth >= max_depth:
         return
@@ -958,10 +1074,18 @@ def _build_tree(
     except DegooAPIError:
         return
 
+    from .vault import decorate_child, present_name
+
     for it in items:
+        child_vault = None
+        if _vault is not None:
+            it, status = decorate_child(_vault_registry(), _vault, it, _rel_path)
+            child_vault = _vault if status == "ok" else None
         cat = it.get("Category", 0)
         icon = _category_icon(cat)
-        name = it.get("Name", "?")
+        # Vault markers contain brackets ("[foreign]") — escape so Rich never
+        # parses them as markup.  Non-vault names keep legacy rendering.
+        name = _esc(present_name(it)) if _vault is not None else it.get("Name", "?")
         item_id = str(it.get("ID", ""))
 
         if long:
@@ -986,7 +1110,18 @@ def _build_tree(
         child = node.add(label)
 
         if cat in FOLDER_CATEGORIES:
-            _build_tree(client, child, item_id, max_depth, current_depth + 1, long=long, limit=limit)
+            child_rel = (_rel_path.rstrip("/") + "/" + it.get("Name", "")) if _vault is not None else ""
+            _build_tree(
+                client,
+                child,
+                item_id,
+                max_depth,
+                current_depth + 1,
+                long=long,
+                limit=limit,
+                _vault=child_vault,
+                _rel_path=child_rel,
+            )
 
 
 # ── Info ──────────────────────────────────────────────────────────────────────
@@ -1113,7 +1248,10 @@ def _print_item_detail(
                 table.add_row(label, f"{_category_icon(cat)} {CATEGORY_NAMES.get(cat, str(cat))}")
             elif label == "Size":
                 if not is_folder:
-                    table.add_row(label, _humanize_size(item.get("Size")))
+                    size_txt = _humanize_size(item.get("Size"))
+                    if "_StoredName" in item:
+                        size_txt += " [dim](encrypted bytes)[/dim]"
+                    table.add_row(label, size_txt)
         else:
             val = item.get(key)
             if val is not None:
@@ -1123,6 +1261,15 @@ def _print_item_detail(
                     table.add_row(label, f"[link={val}]{val}[/link]")
                 else:
                     table.add_row(label, str(val))
+
+    if "_StoredName" in item:
+        status = item.get("_VaultStatus")
+        table.add_row("Vault Root", str(item.get("_VaultRoot", "?")))
+        table.add_row("Stored Name", str(item.get("_StoredName", "")))
+        if item.get("_LogicalPath"):
+            table.add_row("Logical Path", str(item["_LogicalPath"]))
+        if status in ("foreign", "corrupt"):
+            table.add_row("Vault Status", f"[yellow]{status}[/yellow] (not decrypted — left untouched)")
 
     # Folder-specific content stats
     if is_folder:
@@ -1143,28 +1290,120 @@ def _print_item_detail(
 
 
 # ── Search ────────────────────────────────────────────────────────────────────
+def _vault_scan_names(
+    client: "DegooClient",
+    registry: "VaultRegistry",
+    abs_root: str,
+    term: str,
+    limit: int,
+) -> tuple[list[dict], bool]:
+    """Client-side recursive logical-name scan under *abs_root*.
+
+    Returns ``(matches, incomplete)``.  Each match is a vault-decorated item
+    dict with ``_LogicalPath`` set.  Foreign/corrupt entries never match.
+    """
+    from . import vault as _vault_mod
+
+    match = registry.find(abs_root)
+    if match is None:
+        _err(f"--vault-scan path is outside every vault: {abs_root}")
+        raise SystemExit(1)
+    vault, rel = match
+    try:
+        root_item = _vault_mod.resolve_logical(client, registry, abs_root)
+    except _vault_mod.VaultError as e:
+        _err(e)
+        raise SystemExit(1)
+    if root_item is None:
+        _err(f"Path not found: {abs_root}")
+        raise SystemExit(1)
+    _root_cache = {vault.remote: str(root_item["ID"])} if not rel else None
+    needle = term.lower()
+    matches: list[dict] = []
+    incomplete = False
+    # Stack of (stored_id, logical_path, rel-comps).
+    base_path = vault.remote + "".join("/" + c for c in rel)
+    stack = [(str(root_item["ID"]), base_path)]
+    while stack and len(matches) < limit:
+        current_id, logical_parent = stack.pop()
+        try:
+            children = client.list_dir(current_id, limit=None)
+        except DegooAPIError:
+            incomplete = True
+            continue
+        for child in children:
+            decorated, status = _vault_mod.decorate_child(registry, vault, child, logical_parent)
+            if status != "ok":
+                continue
+            logical_path = decorated["_LogicalPath"]
+            if needle in decorated.get("Name", "").lower():
+                matches.append(decorated)
+                if len(matches) >= limit:
+                    break
+            if decorated.get("Category", 0) in FOLDER_CATEGORIES:
+                stack.append((str(decorated["ID"]), logical_path))
+    return matches, incomplete
+
+
 @main.command()
 @click.argument("term")
 @click.option("-n", "--limit", default=50, help="Max results")
+@click.option(
+    "--vault-scan",
+    "vault_scan",
+    default=None,
+    metavar="PATH",
+    help="Also scan logical (decrypted) names under vault PATH client-side.",
+)
 @_OUTPUT_OPTION
-def search(term: str, limit: int, output_format: Optional[str]):
-    """Search for files by name or content."""
+def search(term: str, limit: int, vault_scan: Optional[str], output_format: Optional[str]):
+    """Search for files by name or content.
+
+    Server-side search cannot match encrypted (vault) names.  When vaults are
+    configured a notice is shown; use --vault-scan PATH to scan decrypted
+    names under a vault path instead.
+    """
     client = _client()
+    registry = _vault_registry()
     try:
         items = client.search(term, limit=limit)
     except DegooAPIError as e:
         _err(e)
         raise SystemExit(1)
+    items = [_decorate_any(registry, it) for it in items]
 
-    if not items:
+    from .vault import present_name
+
+    vault_items: list[dict] = []
+    vault_incomplete = False
+    if vault_scan is not None:
+        if not registry:
+            _err("--vault-scan requires a configured [[vault]]")
+            raise SystemExit(1)
+        vault_items, vault_incomplete = _vault_scan_names(client, registry, _to_absolute(vault_scan), term, limit)
+
+    if not items and not vault_items:
         if _want_json(output_format):
-            console.print(_json_output({"term": term, "items": [], "count": 0}))
+            payload: dict = {"term": term, "items": [], "count": 0}
+            if registry or vault_scan is not None:
+                payload["vault_items"] = []
+                payload["vault_incomplete"] = False
+            console.print(_json_output(payload))
             return
         console.print("[dim]  No results found.[/dim]")
+        if registry:
+            console.print(
+                "[dim]  Note: server search cannot match encrypted names — "
+                "use --vault-scan PATH to scan decrypted names.[/dim]"
+            )
         return
 
     if _want_json(output_format):
-        console.print(_json_output({"term": term, "items": [_item_json(it) for it in items], "count": len(items)}))
+        payload = {"term": term, "items": [_item_json(it) for it in items], "count": len(items)}
+        if registry or vault_scan is not None:
+            payload["vault_items"] = [_item_json(it) for it in vault_items]
+            payload["vault_incomplete"] = vault_incomplete
+        console.print(_json_output(payload))
         return
 
     table = Table(title=f"Search: {term}", box=box.SIMPLE_HEAVY)
@@ -1179,12 +1418,28 @@ def search(term: str, limit: int, output_format: Optional[str]):
         table.add_row(
             str(it.get("ID", "")),
             _category_icon(cat),
-            it.get("Name", "?"),
+            _esc(present_name(it)) if "_StoredName" in it else it.get("Name", "?"),
             _humanize_size(it.get("Size")) if cat not in FOLDER_CATEGORIES else "—",
-            it.get("FilePath", "—"),
+            it.get("_LogicalPath") or it.get("FilePath", "—"),
+        )
+    for it in vault_items:
+        cat = it.get("Category", 0)
+        table.add_row(
+            str(it.get("ID", "")),
+            _category_icon(cat),
+            f"[dim](vault)[/dim] {_esc(present_name(it))}",
+            _humanize_size(it.get("Size")) if cat not in FOLDER_CATEGORIES else "—",
+            it.get("_LogicalPath", "—"),
         )
     console.print(table)
-    console.print(f"\n[dim]  {len(items)} result(s)[/dim]")
+    console.print(f"\n[dim]  {len(items) + len(vault_items)} result(s)[/dim]")
+    if registry and vault_scan is None:
+        console.print(
+            "[dim]  Note: server search cannot match encrypted names "
+            f"({len(registry)} vault(s) configured) — use --vault-scan PATH.[/dim]"
+        )
+    elif vault_incomplete:
+        console.print("[dim]  vault scan incomplete — some folders could not be listed.[/dim]")
 
 
 # ── Create folder ─────────────────────────────────────────────────────────────
@@ -1197,7 +1452,10 @@ def mkdir(path: str, output_format: Optional[str]):
     PATH can be an absolute path (/Device/NewFolder) or just a name,
     in which case the folder is created inside the current working directory.
     """
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
 
     # If the path has no slashes, treat it as a bare name relative to CWD.
     is_bare_name = "/" not in path
@@ -1214,21 +1472,51 @@ def mkdir(path: str, output_format: Optional[str]):
         _err("Invalid path")
         raise SystemExit(1)
 
-    # Resolve parent
-    parent_id = "0"
-    if len(parts) > 1:
-        parent_path = "/".join(parts[:-1])
-        parent = client.resolve_path(parent_path)
-        if parent is None:
-            _err(f"Parent path not found: {parent_path}")
-            raise SystemExit(1)
-        parent_id = str(parent["ID"])
+    abs_path = "/" + "/".join(parts)
+    vault_here: Optional["Vault"] = None
+    match = registry.find(abs_path) if registry else None
+    if match is not None:
+        vault_here, rel = match
+        if not rel:
+            # Creating the vault root itself: plaintext, like any normal folder.
+            vault_here = None
+            parent_id = "0"
+            if len(parts) > 1:
+                parent_path = "/".join(parts[:-1])
+                parent = client.resolve_path(parent_path)
+                if parent is None:
+                    _err(f"Parent path not found: {parent_path}")
+                    raise SystemExit(1)
+                parent_id = str(parent["ID"])
+        else:
+            abs_parent = vault_here.remote + "".join("/" + c for c in rel[:-1])
+            try:
+                _vault_mod.encrypt_name(vault_here, rel[-1])  # validate the logical name first
+                parent_id = _vault_mod.resolve_parent_id_logical(client, registry, abs_parent)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+    else:
+        # Resolve parent
+        parent_id = "0"
+        if len(parts) > 1:
+            parent_path = "/".join(parts[:-1])
+            parent = client.resolve_path(parent_path)
+            if parent is None:
+                _err(f"Parent path not found: {parent_path}")
+                raise SystemExit(1)
+            parent_id = str(parent["ID"])
 
     folder_name = parts[-1]
+    stored_name = _vault_mod.encrypt_name(vault_here, folder_name) if vault_here else folder_name
     try:
-        client.mkdir(folder_name, parent_id)
+        client.mkdir(stored_name, parent_id)
         if _want_json(output_format):
-            console.print(_json_output({"ok": True, "name": folder_name, "path": path}))
+            payload = {"ok": True, "name": folder_name, "path": abs_path}
+            if vault_here:
+                payload["stored_name"] = stored_name
+                payload["vault"] = {"root": vault_here.remote}
+            console.print(_json_output(payload))
         else:
             console.print(f"[green]✓[/green] Created folder: {folder_name}")
     except DegooAPIError as e:
@@ -1241,10 +1529,21 @@ def mkdir(path: str, output_format: Optional[str]):
 
 def _resolve_parent_id(client: "DegooClient", parent_path: Optional[str]) -> str:
     """Return the Degoo folder ID for *parent_path* (or the saved cwd)."""
+    from . import vault as _vault_mod
+
     if parent_path is None:
         parent_path = _load_cwd()
     if parent_path == "/" or parent_path == "0":
         return "0"
+    registry = _vault_registry()
+    if registry:
+        abs_parent = parent_path if parent_path.startswith("/") else _to_absolute(parent_path)
+        if registry.find(abs_parent) is not None:
+            try:
+                return _vault_mod.resolve_parent_id_logical(client, registry, abs_parent)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
     parent = client.resolve_path(parent_path)
     if parent is None:
         _err(f"Parent path not found: {parent_path}")
@@ -1310,6 +1609,7 @@ def _upload_one(
     name: Optional[str],
     progress: Any,
     overall_advance: Optional[Any] = None,
+    display_name: Optional[str] = None,
 ) -> None:
     """Upload one local file, adding its row to the shared *progress* display.
 
@@ -1320,7 +1620,7 @@ def _upload_one(
     catch it without the thread swallowing a ``SystemExit``).
     """
     file_size = filepath.stat().st_size
-    display = name or filepath.name
+    display = display_name or name or filepath.name
     task_id = progress.add_task(f"↑ {display}", total=file_size)
     last: list[int] = [0]
 
@@ -1359,6 +1659,45 @@ def _upload_one(
         raise RuntimeError(str(e)) from e
 
 
+def _upload_one_vault(
+    client: "DegooClient",
+    vault: "Vault",
+    filepath: Path,
+    parent_id: str,
+    stored_name: str,
+    progress: Any,
+    staging: Path,
+    overall_advance: Optional[Any] = None,
+) -> None:
+    """Encrypt *filepath* to staging and upload the ciphertext as *stored_name*.
+
+    The plaintext name is shown in progress; only encrypted bytes and the
+    stored name go over the wire (checksum/size/MIME all describe the
+    ciphertext).  The staging file is always removed.
+    """
+    import secrets as _secrets
+
+    from .vault import encrypt_file
+
+    tmp = staging / f"up-{_secrets.token_hex(8)}.bin"
+    encrypt_file(vault, filepath, tmp)
+    try:
+        _upload_one(
+            client,
+            tmp,
+            parent_id,
+            stored_name,
+            progress,
+            overall_advance=overall_advance,
+            display_name=filepath.name,
+        )
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _collect_upload_tasks(
     client: "DegooClient",
     local_dir: Path,
@@ -1367,6 +1706,7 @@ def _collect_upload_tasks(
     *,
     _cat2_resolver: "Optional[Any]" = None,
     _log_console: "Any" = None,
+    _vault: Optional["Vault"] = None,
 ) -> list[tuple[Path, str]]:
     """Recursively create remote dirs and return ``[(local_file, remote_parent_id)]``.
 
@@ -1384,16 +1724,23 @@ def _collect_upload_tasks(
 
     Directory creation is intentionally sequential; file uploads are deferred
     and run in parallel by the caller.
+
+    When *_vault* is set, remote folders are created with encrypted names.
     """
+
     import fnmatch
     import os as _os
+
+    from . import vault as _vault_mod
+
+    remote_dir_name = _vault_mod.encrypt_name(_vault, local_dir.name) if _vault else local_dir.name
 
     # If the folder already exists Degoo returns "Invalid input!" from mkdir.
     # In that case resolve the existing folder and reuse its ID.
     folder_existed = False
     mkdir_result: str = "OK"
     try:
-        mkdir_result = client.mkdir(local_dir.name, parent_id)
+        mkdir_result = client.mkdir(remote_dir_name, parent_id)
         (_log_console or console).print(f"  [blue]mkdir[/blue] {local_dir.name}")
     except DegooAPIError as e:
         msg = str(e).lower()
@@ -1427,9 +1774,11 @@ def _collect_upload_tasks(
         except Exception:  # noqa: BLE001
             new_folder = None  # fall through to resolve_path_under
 
-    # Fall back to listing the parent (works when parent is a real Cat=2 folder)
+    # Fall back to listing the parent (works when parent is a real Cat=2 folder).
+    # Inside a vault this matches on the *stored* name so re-uploads resolve
+    # the same encrypted folder.
     if new_folder is None:
-        new_folder = client.resolve_path_under(actual_parent_id, local_dir.name)
+        new_folder = client.resolve_path_under(actual_parent_id, remote_dir_name)
 
     if new_folder is None:
         if folder_existed:
@@ -1443,7 +1792,7 @@ def _collect_upload_tasks(
     # Build a resolver for our children: after a child mkdir inside new_id
     # (which may be a Cat=6 ghost), Degoo creates a Cat=2 version of new_id
     # visible inside actual_parent_id.  The resolver captures both.
-    _folder_name = local_dir.name
+    _folder_name = remote_dir_name
 
     def _child_resolver() -> str:
         refreshed = client.resolve_path_under(actual_parent_id, _folder_name)
@@ -1465,6 +1814,7 @@ def _collect_upload_tasks(
                     exclude,
                     _cat2_resolver=_child_resolver,
                     _log_console=_log_console,
+                    _vault=_vault,
                 )
             )
             # After the child mkdir triggered Cat=2 creation, refresh new_id
@@ -1519,13 +1869,30 @@ def upload(
         _err("--name can only be used when uploading a single file")
         raise SystemExit(1)
 
+    from . import vault as _vault_mod
+
     client = _client()
     effective_dest = dest if dest is not None else get_default_upload_dir()
     parent_id = _resolve_parent_id(client, effective_dest)
     num_workers = _get_workers(workers)
 
+    # Vault destination: resolve the stored parent and encrypt every file.
+    registry = _vault_registry()
+    vault_dest: Optional["Vault"] = None
+    if registry:
+        abs_dest = effective_dest if effective_dest.startswith("/") else _to_absolute(effective_dest)
+        match = registry.find(abs_dest)
+        if match is not None:
+            vault_dest = match[0]
+            try:
+                parent_id = _vault_mod.resolve_parent_id_logical(client, registry, abs_dest)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+
     # ── Collect all file tasks (dir creation happens here, sequentially) ──────
     all_tasks: list[tuple[Path, str, Optional[str]]] = []
+    vault_names: dict[int, str] = {}  # id(task) -> stored remote name (vault only)
     for file_arg in files:
         p = Path(file_arg)
         if not p.exists():
@@ -1542,13 +1909,23 @@ def upload(
                     parent_id,
                     exclude,
                     _log_console=err_console if _want_json(output_format) else None,
+                    _vault=vault_dest,
                 )
-            except RuntimeError as e:
+            except (RuntimeError, _vault_mod.VaultError) as e:
                 _err(str(e))
                 raise SystemExit(1)
             all_tasks.extend((fp, pid, None) for fp, pid in sub)
         else:
             all_tasks.append((p, parent_id, name if len(files) == 1 else None))
+
+    if vault_dest is not None:
+        try:
+            for task in all_tasks:
+                _fp, _pid, fname = task
+                vault_names[id(task)] = _vault_mod.encrypt_name(vault_dest, fname or _fp.name)
+        except _vault_mod.VaultError as e:
+            _err(e)
+            raise SystemExit(1)
 
     if not all_tasks:
         if _want_json(output_format):
@@ -1562,31 +1939,49 @@ def upload(
 
     total_bytes = sum(fp.stat().st_size for fp, _, _ in all_tasks)
 
-    with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
-        overall = progress.add_task(
-            f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
-            total=total_bytes,
-        )
+    staging = _vault_mod.vault_tempdir() if vault_dest is not None else None
+    try:
+        with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
+            overall = progress.add_task(
+                f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
+                total=total_bytes,
+            )
 
-        def _advance_overall(delta: int) -> None:
-            progress.advance(overall, delta)
+            def _advance_overall(delta: int) -> None:
+                progress.advance(overall, delta)
 
-        def _do_upload(args: tuple[Path, str, Optional[str]]) -> None:
-            fp, pid, fname = args
-            _upload_one(client, fp, pid, fname, progress, overall_advance=_advance_overall)
+            def _do_upload(args: tuple[Path, str, Optional[str]]) -> None:
+                fp, pid, fname = args
+                if vault_dest is not None:
+                    assert staging is not None
+                    _upload_one_vault(
+                        client,
+                        vault_dest,
+                        fp,
+                        pid,
+                        vault_names[id(args)],
+                        progress,
+                        Path(staging.name),
+                        overall_advance=_advance_overall,
+                    )
+                else:
+                    _upload_one(client, fp, pid, fname, progress, overall_advance=_advance_overall)
 
-        with ThreadPoolExecutor(max_workers=num_workers) as executor:
-            futures = {executor.submit(_do_upload, task): task for task in all_tasks}
-            for fut in as_completed(futures):
-                try:
-                    fut.result()
-                    ok += 1
-                except DegooAlreadyExistsError:
-                    skipped += 1
-                except Exception as exc:
-                    failed += 1
-                    fp, _pid, _fname = futures[fut]
-                    errors.append(f"{fp.name}: {exc}")
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                futures = {executor.submit(_do_upload, task): task for task in all_tasks}
+                for fut in as_completed(futures):
+                    try:
+                        fut.result()
+                        ok += 1
+                    except DegooAlreadyExistsError:
+                        skipped += 1
+                    except Exception as exc:
+                        failed += 1
+                        fp, _pid, _fname = futures[fut]
+                        errors.append(f"{fp.name}: {exc}")
+    finally:
+        if staging is not None:
+            staging.cleanup()
 
     if errors:
         for msg in errors:
@@ -1661,6 +2056,78 @@ def _download_one(
         raise RuntimeError(str(e)) from e
 
 
+def _download_one_vault(
+    client: "DegooClient",
+    vault: "Vault",
+    item_id: str,
+    logical_name: str,
+    local_dest: Path,
+    progress: Any,
+    staging: Path,
+    *,
+    name_override: Optional[str] = None,
+    overall_advance: Optional[Any] = None,
+    overwrite: bool = False,
+) -> Path:
+    """Download an encrypted file, verify it, then restore the logical file.
+
+    The ciphertext lands in *staging*; it is decrypted to a temp file whose
+    GCM tag is verified before the result is moved to its final logical name
+    (atomic rename — a failed/corrupt download never touches existing files).
+    """
+    import secrets as _secrets
+
+    from . import vault as _vault_mod
+    from .api import DegooClient as _DegooClient
+
+    final_name = name_override or logical_name
+    _vault_mod._check_logical_component(final_name)
+    dest = Path(local_dest)
+    if dest.is_dir():
+        dest = dest / final_name
+    if not dest.parent.exists():
+        raise RuntimeError(f"Destination directory does not exist: {dest.parent}")
+    if not overwrite:
+        dest = _DegooClient._unique_local_path(dest)
+
+    display = name_override or logical_name
+    task_id = progress.add_task(f"↓ {display}", total=None)
+    last: list[int] = [0]
+
+    def cb(downloaded: int, total: int) -> None:
+        if total:
+            progress.update(task_id, total=total, completed=downloaded)
+        if overall_advance is not None:
+            delta = downloaded - last[0]
+            if delta > 0:
+                overall_advance(delta)
+                last[0] = downloaded
+
+    stored_tmp = staging / f"dl-{_secrets.token_hex(8)}.bin"
+    plain_tmp = staging / f"pt-{_secrets.token_hex(8)}.bin"
+    try:
+        client.download(item_id, stored_tmp.parent, name=stored_tmp.name, progress_callback=cb, overwrite=True)
+        try:
+            _vault_mod.decrypt_file(vault, stored_tmp, plain_tmp)
+        except _vault_mod.VaultError as e:
+            progress.remove_task(task_id)
+            raise RuntimeError(str(e)) from e
+        import os as _os
+
+        _os.replace(plain_tmp, dest)
+        progress.remove_task(task_id)
+        return dest
+    except (DegooAPIError, FileNotFoundError) as e:
+        progress.remove_task(task_id)
+        raise RuntimeError(str(e)) from e
+    finally:
+        for tmp in (stored_tmp, plain_tmp):
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _collect_download_tasks(
     client: "DegooClient",
     folder_id: str,
@@ -1668,13 +2135,21 @@ def _collect_download_tasks(
     local_dest: Path,
     skip_existing: bool = False,
     _log_console: "Any" = None,
+    _vault: Optional["Vault"] = None,
+    _logical_parent: str = "",
 ) -> list[tuple[str, str, Path, int]]:
     """Recursively create local dirs and return ``[(item_id, item_name, local_dest_dir, size)]``.
 
     If *skip_existing* is True, files already present on disk are omitted.
     Pass *_log_console* = ``err_console`` to keep mkdir/skip logs off stdout in
     JSON mode.
+
+    When *_vault* is set, remote children are decrypted to logical names and
+    local directories/files use those logical names (foreign/corrupt entries
+    are listed rawly but walked without vault context and never auto-renamed).
     """
+    from .vault import decorate_child
+
     local_folder = local_dest / folder_name
     local_folder.mkdir(parents=True, exist_ok=True)
     (_log_console or console).print(f"  [blue]mkdir[/blue] {local_folder}")
@@ -1687,23 +2162,33 @@ def _collect_download_tasks(
         return tasks
 
     for item in children:
+        child_vault = None
+        if _vault is not None:
+            item, status = decorate_child(_vault_registry(), _vault, item, _logical_parent)
+            child_vault = _vault if status == "ok" else None
+            logical_parent = item.get("_LogicalPath", _logical_parent)
+        else:
+            logical_parent = ""
+        logical_name = item["Name"]
         if client.is_folder(item):
             tasks.extend(
                 _collect_download_tasks(
                     client,
                     str(item["ID"]),
-                    item["Name"],
+                    logical_name,
                     local_folder,
                     skip_existing,
                     _log_console=_log_console,
+                    _vault=child_vault,
+                    _logical_parent=logical_parent,
                 )
             )
         else:
-            if skip_existing and (local_folder / item["Name"]).exists():
-                (_log_console or console).print(f"  [dim]skip[/dim] {item['Name']} (already exists)")
+            if skip_existing and (local_folder / logical_name).exists():
+                (_log_console or console).print(f"  [dim]skip[/dim] {logical_name} (already exists)")
                 continue
             size = int(item.get("Size") or 0)
-            tasks.append((str(item["ID"]), item["Name"], local_folder, size))
+            tasks.append((str(item["ID"]), logical_name, local_folder, size))
     return tasks
 
 
@@ -1750,15 +2235,18 @@ def download(
         _err("--name can only be used when downloading a single item")
         raise SystemExit(1)
 
+    from . import vault as _vault_mod
+
     client = _client()
     dest_path = Path(dest)
     num_workers = _get_workers(workers)
 
     # ── Collect all file tasks (folder walk + local mkdir happens here) ────────
-    # all_tasks: (item_id, item_name, local_dest_dir, name_override, size)
-    all_tasks: list[tuple[str, str, Path, Optional[str], int]] = []
+    # all_tasks: (item_id, item_name, local_dest_dir, name_override, size, vault|None)
+    all_tasks: list[tuple[str, str, Path, Optional[str], int, Optional["Vault"]]] = []
     for item_arg in items:
         item_id, item = _resolve_item(client, item_arg)
+        item_vault = _vault_for_root(_vault_registry(), item.get("_VaultRoot"))
         # Treat as folder if: Category is a folder type, OR item has no download
         # URL (Degoo sometimes returns Category=Document for folders created via
         # the API when the inferred type doesn't match FOLDER_CATEGORIES).
@@ -1774,12 +2262,20 @@ def download(
                 dest_path,
                 skip_existing,
                 _log_console=err_console if _want_json(output_format) else None,
+                _vault=item_vault,
+                _logical_parent=item.get("_LogicalPath", ""),
             )
-            all_tasks.extend((iid, iname, idest, None, sz) for iid, iname, idest, sz in sub)
+            all_tasks.extend((iid, iname, idest, None, sz, item_vault) for iid, iname, idest, sz in sub)
         else:
+            if item_vault is not None and name is not None and len(items) == 1:
+                try:
+                    _vault_mod._check_logical_component(name)
+                except _vault_mod.VaultError as e:
+                    _err(e)
+                    raise SystemExit(1)
             fname = name if len(items) == 1 else None
             size = int(item.get("Size") or 0)
-            all_tasks.append((item_id, item["Name"], dest_path, fname, size))
+            all_tasks.append((item_id, item["Name"], dest_path, fname, size, item_vault))
 
     if not all_tasks:
         if _want_json(output_format):
@@ -1791,29 +2287,47 @@ def download(
     ok = failed = 0
     errors: list[str] = []
 
-    total_bytes = sum(sz for _, _, _, _, sz in all_tasks)
+    total_bytes = sum(sz for _, _, _, _, sz, _ in all_tasks)
 
-    with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
-        overall = progress.add_task(
-            f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
-            total=total_bytes or len(all_tasks),
-        )
-
-        def _advance_overall(delta: int) -> None:
-            progress.advance(overall, delta)
-
-        def _do_download(args: tuple[str, str, Path, Optional[str], int]) -> None:
-            iid, iname, idest, fname, _sz = args
-            _download_one(
-                client,
-                iid,
-                iname,
-                idest,
-                progress,
-                name_override=fname,
-                overall_advance=_advance_overall,
-                overwrite=overwrite,
+    # Staging dir for ciphertext temp files (shared by workers, cleaned up after).
+    staging = _vault_mod.vault_tempdir() if any(v is not None for *_, v in all_tasks) else None
+    try:
+        with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
+            overall = progress.add_task(
+                f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
+                total=total_bytes or len(all_tasks),
             )
+
+            def _advance_overall(delta: int) -> None:
+                progress.advance(overall, delta)
+
+            def _do_download(args: tuple[str, str, Path, Optional[str], int, Optional["Vault"]]) -> None:
+                iid, iname, idest, fname, _sz, vvault = args
+                if vvault is not None:
+                    assert staging is not None
+                    _download_one_vault(
+                        client,
+                        vvault,
+                        iid,
+                        iname,
+                        idest,
+                        progress,
+                        Path(staging.name),
+                        name_override=fname,
+                        overall_advance=_advance_overall,
+                        overwrite=overwrite,
+                    )
+                else:
+                    _download_one(
+                        client,
+                        iid,
+                        iname,
+                        idest,
+                        progress,
+                        name_override=fname,
+                        overall_advance=_advance_overall,
+                        overwrite=overwrite,
+                    )
 
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
             futures = {executor.submit(_do_download, task): task for task in all_tasks}
@@ -1823,8 +2337,11 @@ def download(
                     ok += 1
                 except Exception as exc:
                     failed += 1
-                    _iid, iname, _idest, _fname, _sz = futures[fut]
+                    _iid, iname, _idest, _fname, _sz, _vv = futures[fut]
                     errors.append(f"{iname}: {exc}")
+    finally:
+        if staging is not None:
+            staging.cleanup()
 
     if errors:
         for msg in errors:
@@ -1842,6 +2359,63 @@ def download(
     console.print(f"[green]✓[/green] {_transfer_summary(ok, action='downloaded')}")
 
 
+# ── Vault (transparent per-folder encryption) ─────────────────────────────────
+def _vault_registry() -> Optional["VaultRegistry"]:
+    """Load the configured vaults, or ``None`` when no ``[[vault]]`` is set.
+
+    Invalid vault configuration is fatal: refusing to run is safer than
+    silently treating encrypted paths as plaintext.
+    """
+    from .config import get_vault_entries
+    from .vault import VaultError, VaultRegistry
+
+    entries = get_vault_entries()
+    if not entries:
+        return None
+    try:
+        return VaultRegistry.from_entries(entries)
+    except VaultError as e:
+        _err(f"Invalid [[vault]] configuration: {e}")
+        raise SystemExit(1)
+
+
+def _vault_for_root(registry: Optional["VaultRegistry"], root: Optional[str]) -> Optional["Vault"]:
+    """Return the vault with remote *root* from *registry* (None if absent)."""
+    if not registry or not root:
+        return None
+    for vault in registry.vaults:
+        if vault.remote == root:
+            return vault
+    return None
+
+
+def _decorate_any(registry: Optional["VaultRegistry"], item: dict) -> dict:
+    """Best-effort vault decoration for context-free listings (search/feed/…).
+
+    Items whose names decrypt under a configured vault are shown with their
+    logical name (marked); foreign names stay untouched.
+    """
+    if not registry:
+        return item
+    from .vault import VaultAuthError, decrypt_name_any
+
+    try:
+        found = decrypt_name_any(registry, item.get("Name", ""))
+    except VaultAuthError:
+        copy = dict(item)
+        copy["_StoredName"] = item.get("Name", "")
+        copy["_VaultStatus"] = "corrupt"
+        return copy
+    if found is None:
+        return item
+    vault, logical = found
+    copy = dict(item)
+    copy["_StoredName"] = item.get("Name", "")
+    copy["_VaultRoot"] = vault.remote
+    copy["Name"] = logical
+    return copy
+
+
 # ── Move / Copy ───────────────────────────────────────────────────────────────
 def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
     """Resolve a path (e.g. /Web/foo) or bare numeric ID to (id_str, item_dict).
@@ -1852,15 +2426,48 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
     Bare names without a leading ``/`` (e.g. ``photo.jpg`` or ``2024``) are
     treated as relative to the stored CWD, just like a real shell would.
     Raises SystemExit(1) if not found.
+
+    Inside a configured vault the returned item carries the *logical* name in
+    ``Name`` (plus ``_StoredName`` / ``_VaultRoot`` / ``_LogicalPath``).
     """
+    from . import vault as _vault_mod
+
+    registry = _vault_registry()
     if path_or_id.lstrip("-").isdigit():
         item = client.get_item(path_or_id)
         if item is None:
             _err(f"Not found: {path_or_id}")
             raise SystemExit(1)
+        if registry:
+            try:
+                found = _vault_mod.logical_path_for_id(client, registry, path_or_id)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            if found is not None:
+                vault, logical_path = found
+                leaf = logical_path.rsplit("/", 1)[-1]
+                return str(item["ID"]), _vault_mod.decorate_item(item, vault, leaf, logical_path)
         return path_or_id, item
     # Relative paths → prefix with CWD so resolve_path always gets an absolute path
-    item = client.resolve_path(_to_absolute(path_or_id))
+    abs_path = _to_absolute(path_or_id)
+    if registry:
+        match = registry.find(abs_path)
+        if match is not None:
+            vault, rel = match
+            try:
+                item = _vault_mod.resolve_logical(client, registry, abs_path)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            if item is None:
+                _err(f"Not found: {path_or_id}")
+                raise SystemExit(1)
+            if not rel:
+                return str(item["ID"]), item  # the vault root itself (plaintext)
+            logical_path = vault.remote + "".join("/" + c for c in rel)
+            return str(item["ID"]), _vault_mod.decorate_item(item, vault, rel[-1], logical_path)
+    item = client.resolve_path(abs_path)
     if item is None:
         _err(f"Not found: {path_or_id}")
         raise SystemExit(1)
@@ -1895,25 +2502,62 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
       cligoo mv /Web/OldProject /Web/Archive/NewProject
           → /Web/Archive must exist, NewProject must not; result: move + rename
     """
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
     dest_is_id = dest.lstrip("-").rstrip("/").isdigit()
     force_inside = dest_is_id or dest.endswith("/")
     dest_stripped = dest.rstrip("/")
 
     try:
         src_id, src_item = _resolve_item(client, src)
+        src_vault = _vault_for_root(registry, src_item.get("_VaultRoot"))
 
         # Resolve dest: numeric IDs use get_item, paths use resolve_path
         if dest_is_id:
             dest_item = client.get_item(dest_stripped)
+            if dest_item is None:
+                _err(f"Not found: {dest}")
+                raise SystemExit(1)
+            if registry:
+                try:
+                    found = _vault_mod.logical_path_for_id(client, registry, dest_stripped)
+                except _vault_mod.VaultError as e:
+                    _err(e)
+                    raise SystemExit(1)
+                dest_vault = found[0] if found else None
+                if found is not None:
+                    _vault, logical_path = found
+                    dest_item = _vault_mod.decorate_item(
+                        dest_item, _vault, logical_path.rsplit("/", 1)[-1], logical_path
+                    )
+            else:
+                dest_vault = None
         else:
-            dest_item = client.resolve_path(_to_absolute(dest_stripped))
+            abs_dest_existing = _to_absolute(dest_stripped)
+            dest_match = registry.find(abs_dest_existing) if registry else None
+            if dest_match is not None:
+                dest_vault, _rel = dest_match
+                try:
+                    dest_item = _vault_mod.resolve_logical(client, registry, abs_dest_existing)
+                except _vault_mod.VaultError as e:
+                    _err(e)
+                    raise SystemExit(1)
+            else:
+                dest_vault = None
+                dest_item = client.resolve_path(abs_dest_existing)
 
         if dest_item is not None:
             # Destination already exists
             if force_inside:
                 if not client.is_folder(dest_item):
                     _err(f"{dest_stripped} is not a folder")
+                    raise SystemExit(1)
+                try:
+                    _vault_mod.check_same_vault(src_vault, dest_vault, op="move")
+                except _vault_mod.VaultBoundaryError as e:
+                    _err(e)
                     raise SystemExit(1)
                 client.move([src_id], str(dest_item["ID"]))
                 if _want_json(output_format):
@@ -1939,9 +2583,25 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
         new_name = dest_parts[-1]
         dest_parent_path = "/" + "/".join(dest_parts[:-1]) if len(dest_parts) > 1 else "/"
 
-        dest_parent = client.resolve_path(dest_parent_path)
+        dest_parent_match = registry.find(dest_parent_path) if registry else None
+        if dest_parent_match is not None:
+            dest_parent_vault = dest_parent_match[0]
+            try:
+                dest_parent = _vault_mod.resolve_logical(client, registry, dest_parent_path)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+        else:
+            dest_parent_vault = None
+            dest_parent = client.resolve_path(dest_parent_path)
         if dest_parent is None:
             _err(f"Parent not found: {dest_parent_path}")
+            raise SystemExit(1)
+
+        try:
+            _vault_mod.check_same_vault(src_vault, dest_parent_vault, op="move")
+        except _vault_mod.VaultBoundaryError as e:
+            _err(e)
             raise SystemExit(1)
 
         dest_parent_id = str(dest_parent["ID"])
@@ -1949,7 +2609,8 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
 
         if dest_parent_id != src_parent_id:
             client.move([src_id], dest_parent_id)
-        client.rename(src_id, new_name)
+        stored_new = _vault_mod.encrypt_name(dest_parent_vault, new_name) if dest_parent_vault else new_name
+        client.rename(src_id, stored_new)
         if _want_json(output_format):
             console.print(_json_output({"ok": True, "src": src, "dest": dest_stripped}))
         else:
@@ -1968,11 +2629,24 @@ def cp(src: str, dest_folder: str, output_format: Optional[str]):
     """Copy SRC into DEST_FOLDER (DEST_FOLDER must already exist).
 
     Same placement semantics as mv — SRC is placed inside DEST_FOLDER.
+    Copies across vault boundaries are refused (re-encrypt via download).
     """
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
     try:
-        src_id = _resolve_id(client, src)
-        dest_id = _resolve_id(client, dest_folder)
+        src_id, src_item = _resolve_item(client, src)
+        dest_id, dest_item = _resolve_item(client, dest_folder)
+        try:
+            _vault_mod.check_same_vault(
+                _vault_for_root(registry, src_item.get("_VaultRoot")),
+                _vault_for_root(registry, dest_item.get("_VaultRoot")),
+                op="copy",
+            )
+        except _vault_mod.VaultBoundaryError as e:
+            _err(e)
+            raise SystemExit(1)
         client.move([src_id], dest_id, copy=True)
         if _want_json(output_format):
             console.print(_json_output({"ok": True, "src": src, "dest": dest_folder}))
@@ -1990,10 +2664,24 @@ def cp(src: str, dest_folder: str, output_format: Optional[str]):
 @_OUTPUT_OPTION
 def rename(src: str, new_name: str, output_format: Optional[str]):
     """Rename SRC to NEW_NAME (path or numeric ID)."""
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
     try:
-        src_id = _resolve_id(client, src)
-        client.rename(src_id, new_name)
+        src_id, src_item = _resolve_item(client, src)
+        src_vault = _vault_for_root(registry, src_item.get("_VaultRoot"))
+        stored_new = new_name
+        if src_vault is not None:
+            if "/" in new_name:
+                _err("NEW_NAME must be a single name, not a path")
+                raise SystemExit(1)
+            try:
+                stored_new = _vault_mod.encrypt_name(src_vault, new_name)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+        client.rename(src_id, stored_new)
         if _want_json(output_format):
             console.print(_json_output({"ok": True, "src": src, "new_name": new_name}))
         else:
@@ -2084,12 +2772,17 @@ def trash(limit: int, output_format: Optional[str]):
     table.add_column("Name")
     table.add_column("Size", justify="right")
 
+    from .vault import present_name
+
+    items = [_decorate_any(_vault_registry(), it) for it in items]
+
     for it in items:
         cat = it.get("Category", 0)
+        shown = _esc(present_name(it)) if "_StoredName" in it else it.get("Name", "?")
         table.add_row(
             str(it.get("ID", "")),
             _category_icon(cat),
-            it.get("Name", "?"),
+            shown,
             _humanize_size(it.get("Size")),
         )
     console.print(table)
@@ -2194,6 +2887,10 @@ def shared(limit: int, long: bool, output_format: Optional[str]):
             console.print("[dim]  No shared items.[/dim]")
         return
 
+    from .vault import present_name
+
+    items = [_decorate_any(_vault_registry(), it) for it in items]
+
     if _want_json(output_format):
         result_items = []
         for it in items:
@@ -2223,7 +2920,7 @@ def shared(limit: int, long: bool, output_format: Optional[str]):
         row = [
             str(it.get("ID", "")),
             _category_icon(cat),
-            it.get("Name", "?"),
+            _esc(present_name(it)) if "_StoredName" in it else it.get("Name", "?"),
             _humanize_size(it.get("Size")) if cat not in FOLDER_CATEGORIES else "—",
         ]
         if long:
@@ -2337,14 +3034,17 @@ def _feed_date(it: dict) -> str:
     return _format_time(it.get("CreationTime"))
 
 
-def _add_feed_row(table: Table, it: dict) -> None:
+def _add_feed_row(table: Table, it: dict, registry: Optional["VaultRegistry"] = None) -> None:
+    from .vault import present_name
+
     cat = it.get("Category", 0)
+    shown = _esc(present_name(it)) if "_StoredName" in it else it.get("Name", "?")
     table.add_row(
         str(it.get("ID", "")),
         _category_icon(cat),
-        it.get("Name", "?"),
+        shown,
         _humanize_size(it.get("Size")) if cat not in FOLDER_CATEGORIES else "—",
-        it.get("FilePath") or "—",
+        it.get("_LogicalPath") or it.get("FilePath") or "—",
         _platform_label(it.get("Platform")),
         _feed_date(it),
     )
@@ -2376,10 +3076,11 @@ def feed(limit: int, watch: bool, interval: int, output_format: Optional[str]):
     """
     client = _client()
     want_json = _want_json(output_format)
+    feed_registry = _vault_registry()
 
     def _fetch() -> list[dict]:
         try:
-            return client.get_feed(limit=limit)
+            return [_decorate_any(feed_registry, it) for it in client.get_feed(limit=limit)]
         except DegooAPIError as e:
             _err(e)
             raise SystemExit(1)
@@ -2472,6 +3173,64 @@ def shell_cmd() -> None:
 
     client = _client()
     DegooShell(client, start_path="/").cmdloop()
+
+
+# ── Vault key management ──────────────────────────────────────────────────────
+@main.command("vault-keygen")
+@click.option(
+    "--out",
+    "out_path",
+    default="~/.config/cligoo/keys/vault.key",
+    show_default=True,
+    help="Where to write the new 32-byte master key.",
+)
+@click.option("--force", is_flag=True, help="Overwrite an existing key file (the old key is lost).")
+@_OUTPUT_OPTION
+def vault_keygen(out_path: str, force: bool, output_format: Optional[str]) -> None:
+    """Generate a master key file for a transparent-encryption vault.
+
+    \b
+    The key file holds 32 random bytes (written with mode 0600).  Reference it
+    from config.toml:
+
+      [[vault]]
+      remote = "/Web/Backups/private"
+      key_file = "~/.config/cligoo/keys/vault.key"
+
+    Back the key file up separately — losing it makes the vault unrecoverable
+    by design, and it is never uploaded to Degoo.
+    """
+    import os
+    import secrets
+
+    from .vault import key_fingerprint
+
+    path = Path(os.path.expanduser(os.path.expandvars(out_path)))
+    if path.exists() and not force:
+        _err(f"Key file already exists: {path} (use --force to overwrite)")
+        raise SystemExit(1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(secrets.token_bytes(32))
+    except Exception:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    fingerprint = key_fingerprint(path.read_bytes())
+    if _want_json(output_format):
+        console.print(_json_output({"ok": True, "key_file": str(path), "fingerprint": fingerprint}))
+    else:
+        console.print(f"[green]✓[/green] Wrote new vault key: {path} (mode 0600)")
+        console.print(f"  fingerprint: {fingerprint}")
+        console.print("  Next: add a [[vault]] section to ~/.config/cligoo/config.toml (see docs/VAULT_DESIGN.md).")
 
 
 if __name__ == "__main__":

@@ -157,17 +157,45 @@ class DegooShell(cmd.Cmd):
         self._dir_cache[parent_id] = (now, children)
         return children
 
+    def _shell_vaults(self):  # type: ignore[no-untyped-def]  # noqa: ANN201,ANN202
+        """Configured vaults, or None (config errors degrade completion silently)."""
+        try:
+            from .config import get_vault_entries
+            from .vault import VaultRegistry
+        except ImportError:
+            return None
+        try:
+            entries = get_vault_entries()
+        except Exception:  # noqa: BLE001
+            return None
+        if not entries:
+            return None
+        try:
+            return VaultRegistry.from_entries(entries)
+        except Exception:  # noqa: BLE001
+            return None
+
     def _resolve_path_cached(self, path: str) -> dict | None:
         """``resolve_path`` with a short TTL cache.
 
         Avoids one API round-trip per path component for every Tab press when
-        the settled portion of the path hasn't changed.
+        the settled portion of the path hasn't changed.  Inside a vault the
+        logical path is resolved through the namespace layer.
         """
         now = time.monotonic()
         entry = self._path_cache.get(path)
         if entry and now - entry[0] < _CACHE_TTL:
             return entry[1]
-        item = self.client.resolve_path(path)
+        try:
+            registry = self._shell_vaults()
+            if registry is not None and registry.find(path) is not None:
+                from . import vault as _vault_mod
+
+                item = _vault_mod.resolve_logical(self.client, registry, path)
+            else:
+                item = self.client.resolve_path(path)
+        except Exception:  # noqa: BLE001
+            item = None
         self._path_cache[path] = (now, item)
         return item
 
@@ -215,8 +243,21 @@ class DegooShell(cmd.Cmd):
             # graceful degradation of tab completion rather than breaking the REPL
             return []
 
+        # Inside a vault, complete on logical (decrypted) names.
+        vault_here = None
+        registry = self._shell_vaults()
+        if registry is not None and registry.find(parent_path) is not None:
+            from .vault import decorate_child
+
+            match = registry.find(parent_path)
+            vault_here = match[0] if match else None
+        if vault_here is not None:
+            shown: list[tuple[dict, str]] = [decorate_child(registry, vault_here, c, parent_path) for c in children]
+        else:
+            shown = [(c, "ok") for c in children]
+
         completions: list[str] = []
-        for child in children:
+        for child, _status in shown:
             name: str = child.get("Name", "")
             if not name.lower().startswith(prefix.lower()):
                 continue
@@ -268,9 +309,20 @@ class DegooShell(cmd.Cmd):
                 # so the CLI command can report it as not found (rather than hiding the error)
                 results.append(self._resolve_degoo(raw))
                 continue
+            # Inside a vault, match globs against logical (decrypted) names.
+            vault_here = None
+            registry = self._shell_vaults()
+            if registry is not None:
+                match = registry.find(parent_path)
+                vault_here = match[0] if match else None
+            display = children
+            if vault_here is not None:
+                from .vault import decorate_child
+
+                display = [decorate_child(registry, vault_here, c, parent_path)[0] for c in children]
             matches = [
                 parent_path.rstrip("/") + "/" + c["Name"]
-                for c in children
+                for c in display
                 if fnmatch.fnmatch(c.get("Name", ""), pattern)
             ]
             if matches:
@@ -394,7 +446,13 @@ class DegooShell(cmd.Cmd):
             self._update_prompt()
             return
         try:
-            item = self.client.resolve_path(resolved)
+            registry = self._shell_vaults()
+            if registry is not None and registry.find(resolved) is not None:
+                from . import vault as _vault_mod
+
+                item = _vault_mod.resolve_logical(self.client, registry, resolved)
+            else:
+                item = self.client.resolve_path(resolved)
             if item is None:
                 print(f"  ✗ Not found: {resolved}")
                 return

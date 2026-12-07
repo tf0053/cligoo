@@ -24,8 +24,13 @@ Sections
     compact_json : bool — compact vs pretty-printed JSON output (default false)
 
 [advanced]
-    standalone_nav : bool — Enable ``cd`` and ``pwd`` as standalone commands (default false).
-                            By default these only work inside ``cligoo shell``.
+    standalone_nav : bool — Enable ``cd`` and ``pwd`` as standalone commands (default False).
+                             By default these only work inside ``cligoo shell``.
+
+[[vault]] (repeatable, TOML only — never in legacy JSON)
+    remote   : str — Absolute Degoo path of the encrypted root (e.g. "/Web/Backups/private").
+                     The root folder itself stays plaintext; its children are converted.
+    key_file : str — Path to a 32-byte master key file (raw, base64 or hex text).
 """
 
 from __future__ import annotations
@@ -261,6 +266,21 @@ def get_upload_retries() -> int:
         return max(0, int(value))
     except (TypeError, ValueError):
         return 5
+
+
+def get_vault_entries() -> list[dict]:
+    """Return the raw ``[[vault]]`` entries from config.toml (``[]`` when unconfigured).
+
+    Each entry is a dict with ``remote`` and ``key_file`` keys.  Validation
+    (nesting, key loading) happens in :mod:`cligoo.vault`.
+    """
+    data = _load_structured()
+    entries = data.get("vault", [])
+    if isinstance(entries, dict):
+        entries = [entries]
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, dict)]
 
 
 def get_standalone_nav_enabled() -> bool:

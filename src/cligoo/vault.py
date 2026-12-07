@@ -187,7 +187,7 @@ class VaultRegistry:
         comps = _split_comps(abs_logical_path)
         for vault in self.vaults:
             if comps[: len(vault.comps)] == list(vault.comps):
-                return vault, tuple(comps[len(vault.comps):])
+                return vault, tuple(comps[len(vault.comps) :])
         return None
 
     def is_vault_root(self, abs_logical_path: str) -> bool:
@@ -212,12 +212,10 @@ class VaultRegistry:
             vaults.append(Vault(remote=norm, master=master, source=str(key_file)))
         # Reject nested / overlapping vault roots (ambiguous ownership).
         for i, a in enumerate(vaults):
-            for b in vaults[i + 1:]:
+            for b in vaults[i + 1 :]:
                 shorter, longer = (a, b) if len(a.comps) <= len(b.comps) else (b, a)
                 if list(longer.comps[: len(shorter.comps)]) == list(shorter.comps):
-                    raise VaultConfigError(
-                        f"Vault remotes must not nest or overlap: {a.remote!r} vs {b.remote!r}"
-                    )
+                    raise VaultConfigError(f"Vault remotes must not nest or overlap: {a.remote!r} vs {b.remote!r}")
         return VaultRegistry(vaults)
 
 
@@ -235,7 +233,9 @@ def _check_logical_component(name: str) -> bytes:
 
 def _check_decrypted_component(name: str, *, stored: str = "") -> str:
     if not name or name in (".", "..") or "/" in name or "\x00" in name:
-        raise VaultAuthError(f"Decrypted name failed validation (stored {stored!r}) — refusing to write outside destination")
+        raise VaultAuthError(
+            f"Decrypted name failed validation (stored {stored!r}) — refusing to write outside destination"
+        )
     return name
 
 
@@ -257,12 +257,12 @@ def decrypt_name(vault: Vault, stored_name: str) -> Optional[str]:
     if not stored_name.startswith(VAULT_NAME_PREFIX):
         return None
     try:
-        blob = _b64decode(stored_name[len(VAULT_NAME_PREFIX):].encode("ascii"))
+        blob = _b64decode(stored_name[len(VAULT_NAME_PREFIX) :].encode("ascii"))
     except Exception as exc:
         raise VaultAuthError(f"Stored name {stored_name!r} is not valid base64") from exc
     if len(blob) < 1 + _NONCE_LEN + _TAG_LEN or blob[:1] != _NAME_VERSION:
         raise VaultAuthError(f"Stored name {stored_name!r} has an unknown version or is truncated")
-    nonce, ct = blob[1:1 + _NONCE_LEN], blob[1 + _NONCE_LEN:]
+    nonce, ct = blob[1 : 1 + _NONCE_LEN], blob[1 + _NONCE_LEN :]
     try:
         plaintext = _aesgcm_decrypt(vault.name_key, nonce, ct)
     except InvalidTag as exc:
@@ -340,7 +340,7 @@ def decrypt_file(vault: Vault, src: Path, dst: Path) -> None:
         header = fin.read(len(_CONTENT_MAGIC) + _NONCE_LEN)
         if header[: len(_CONTENT_MAGIC)] != _CONTENT_MAGIC:
             raise VaultAuthError(f"Encrypted file {src} has an unknown format (no CG01 magic)")
-        nonce = header[len(_CONTENT_MAGIC):]
+        nonce = header[len(_CONTENT_MAGIC) :]
         fin.seek(-_TAG_LEN, os.SEEK_END)
         tag = fin.read(_TAG_LEN)
         fin.seek(len(header))
@@ -357,8 +357,7 @@ def decrypt_file(vault: Vault, src: Path, dst: Path) -> None:
                 decryptor.finalize()
             except InvalidTag as exc:
                 raise VaultAuthError(
-                    f"Cannot decrypt {src}: wrong key or corrupt data "
-                    f"(vault {vault.remote!r}, key {vault.fingerprint})"
+                    f"Cannot decrypt {src}: wrong key or corrupt data (vault {vault.remote!r}, key {vault.fingerprint})"
                 ) from exc
 
 
@@ -403,7 +402,9 @@ def find_child_by_logical(client: Any, parent_id: str, vault: Vault, logical_nam
     return best
 
 
-def resolve_logical(client: Any, registry: VaultRegistry, abs_path: str, _root_cache: Optional[dict] = None) -> Optional[dict]:
+def resolve_logical(
+    client: Any, registry: VaultRegistry, abs_path: str, _root_cache: Optional[dict] = None
+) -> Optional[dict]:
     """Resolve a logical absolute path (vault-aware); ``None`` when missing."""
     match = registry.find(abs_path if abs_path.startswith("/") else "/" + abs_path)
     if match is None:
@@ -479,9 +480,7 @@ def decorate_item(item: dict, vault: Vault, logical_name: str, logical_path: str
     return copy
 
 
-def decorate_child(
-    registry: VaultRegistry, vault: Vault, item: dict, logical_parent: str
-) -> tuple[dict, str]:
+def decorate_child(registry: VaultRegistry, vault: Vault, item: dict, logical_parent: str) -> tuple[dict, str]:
     """Decorate one listed child; status is ``ok`` | ``foreign`` | ``corrupt``.
 
     Foreign (non-vault, e.g. written by another client) and corrupt entries
