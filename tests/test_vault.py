@@ -593,7 +593,9 @@ def test_cli_upload_recursive_uses_encrypted_dirs(tmp_path):
     tree.add("1", "0", "Web", category=2)
     tree.add("2", "1", "Backups", category=2)
     tree.add("3", "2", "private", category=2)
-    mock = _mock_from_tree(tree, mkdir=fake_mkdir, upload=fake_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    mock = _mock_from_tree(
+        tree, mkdir=fake_mkdir, upload=fake_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)}
+    )
     mock.get_item.side_effect = fake_get_item
     local_dir = tmp_path / "data"
     (local_dir / "sub").mkdir(parents=True)
@@ -685,3 +687,352 @@ def test_cli_vault_keygen(tmp_path):
     # No --force: refuse to overwrite.
     result = _runner().invoke(main, ["vault-keygen", "--out", str(out)])
     assert result.exit_code == 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Review follow-ups: fail-closed behavior must be covered by tests that fail
+# without the corresponding fix.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_malformed_config_refuses_to_run(tmp_path):
+    """Unparsable config or bad vault shapes must fail, never disable vaults."""
+    from cligoo import config
+
+    bad_toml = tmp_path / "config.toml"
+    bad_toml.write_text("[broken\n")
+    with (
+        patch.object(config, "TOML_FILE", bad_toml),
+        patch.object(config, "CONFIG_FILE", tmp_path / "legacy.json"),
+    ):
+        with pytest.raises(config.ConfigError):
+            config.get_vault_entries()
+    wrong_shape = tmp_path / "config2.toml"
+    wrong_shape.write_text("vault = 123\n")
+    with (
+        patch.object(config, "TOML_FILE", wrong_shape),
+        patch.object(config, "CONFIG_FILE", tmp_path / "legacy.json"),
+    ):
+        with pytest.raises(config.ConfigError):
+            config.get_vault_entries()
+
+
+def test_malformed_config_cli_refuses(tmp_path):
+    """Any vault-aware command exits non-zero instead of uploading plaintext."""
+    from cligoo import config
+
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    bad_toml = tmp_path / "config.toml"
+    bad_toml.write_text("vault = [123]\n")
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        patch.object(config, "TOML_FILE", bad_toml),
+        patch.object(config, "CONFIG_FILE", tmp_path / "legacy.json"),
+    ):
+        result = _runner().invoke(main, ["ls", "/"])
+    assert result.exit_code == 1, result.output
+    assert "Invalid [[vault]]" in result.output
+
+
+def test_recursive_upload_crossing_into_vault_refused(tmp_path):
+    """Uploading a plaintext ancestor must not write plaintext into a vault."""
+    vault, tree, logical = _vault_tree()
+    uploaded: list = []
+    mock = _mock_from_tree(tree, upload=lambda fp, pid="0", **kw: uploaded.append(fp) or "x")
+    mock.get_user_info = lambda: {"FileSizeLimit": str(10**12)}
+    local_dir = tmp_path / "Backups"
+    (local_dir / "private").mkdir(parents=True)
+    (local_dir / "private" / "evil.txt").write_text("plaintext")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local_dir), "-t", "/Web", "-r"])
+    assert result.exit_code == 1, result.output
+    assert "inside vault" in result.output
+    assert uploaded == [], "no file byte may be uploaded once the crossing is detected"
+
+
+def test_vault_root_mutations_refused():
+    vault, tree, logical = _vault_tree()
+    tree.add("4", "1", "Other", category=2)
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        assert _runner().invoke(main, ["rename", "/Web/Backups/private", "newroot"]).exit_code == 1
+        assert _runner().invoke(main, ["rm", "-r", "/Web/Backups/private"]).exit_code == 1
+        assert _runner().invoke(main, ["mv", "/Web/Backups", "/Web/Other/"]).exit_code == 1
+        # ... and by ID as well.
+        assert _runner().invoke(main, ["rename", "3", "newroot"]).exit_code == 1
+    assert mock.rename.call_count == 0
+    assert mock.delete.call_count == 0
+
+
+def test_foreign_folder_id_as_move_dest_refused():
+    """A foreign entry below a vault is not usable as a plaintext destination."""
+    vault, tree, logical = _vault_tree()
+    tree.add("20", "1", "note.txt", category=6, url="https://cdn.example/n")
+    tree.add("21", "3", "rawdir", category=2)  # plaintext folder inside the vault
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["mv", "/Web/note.txt", "21/"])
+    assert result.exit_code == 1, result.output
+    assert "encryption boundaries" in result.output
+    assert mock.move.call_count == 0
+
+
+def test_ambiguous_logical_name_refused():
+    """Two distinct stored items with one logical name must not resolve silently."""
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    tree.add("10", "3", encrypt_name(vault, "dup.txt"), category=6, url="https://cdn.example/a")
+    tree.add("11", "3", encrypt_name(vault, "dup.txt"), category=6, url="https://cdn.example/b")
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web/Backups/private/dup.txt", "-t", "."])
+    assert result.exit_code == 1, result.output
+    assert "Ambiguous logical name" in result.output
+    assert mock.download.call_count == 0
+
+
+def test_mv_validates_name_before_moving():
+    """An invalid new name must fail before the item is moved anywhere."""
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    long_name = "x" * 181
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["mv", "/Web/Backups/private/report.csv", f"/Web/Backups/private/{long_name}"])
+    assert result.exit_code == 1, result.output
+    assert mock.move.call_count == 0
+    assert mock.rename.call_count == 0
+
+
+def test_download_from_ancestor_enters_vault(tmp_path):
+    """Recursive restore starting above the vault restores decrypted names."""
+    vault, tree, logical = _vault_tree()
+    payloads = {"10": b"ancestor restore payload", "12": "ネスト画像\x00bin".encode()}
+
+    def fake_download(item_id, dest=".", *, name=None, progress_callback=None, overwrite=False):
+        dest = Path(dest)
+        if dest.is_dir():
+            dest = dest / (name or f"degoo_{item_id}")
+        src = tmp_path / f"cipher-{item_id}.bin"
+        src.write_bytes(payloads[str(item_id)])
+        enc = tmp_path / f"cipher-{item_id}.enc"
+        encrypt_file(vault, src, enc)
+        dest.write_bytes(enc.read_bytes())
+        return dest
+
+    mock = _mock_from_tree(tree, download=fake_download)
+    outdir = tmp_path / "restore"
+    outdir.mkdir()
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web", "-t", str(outdir), "-r"])
+    assert result.exit_code == 0, result.output
+    for item_id, payload in payloads.items():
+        logical_name = logical[item_id]
+        sub = "private" if item_id == "10" else "private/docs"
+        restored = outdir / "Web" / "Backups" / sub / logical_name
+        # Restored through the vault layer: already decrypted with logical names.
+        assert restored.read_bytes() == payload
+
+
+def test_download_incomplete_walk_fails(tmp_path):
+    """A listing failure mid-restore fails the command instead of partial success."""
+    vault, tree, logical = _vault_tree()
+
+    def boom_list(parent_id="0", *, limit=None, order=None):
+        if str(parent_id) == "3":
+            raise RuntimeError("boom")
+        return tree.list_dir(parent_id, limit=limit, order=order)
+
+    mock = _mock_from_tree(tree)
+    mock.list_dir.side_effect = boom_list
+    outdir = tmp_path / "restore"
+    outdir.mkdir()
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web/Backups/private", "-t", str(outdir), "-r"])
+    assert result.exit_code == 1, result.output
+    assert "incomplete" in result.output.lower()
+
+
+def test_download_corrupt_with_overwrite_keeps_existing(tmp_path):
+    vault, tree, logical = _vault_tree()
+    corrupt = b"CG01" + b"\x00" * 12 + b"not-valid-ciphertext..........."
+
+    def fake_download(item_id, dest=".", *, name=None, progress_callback=None, overwrite=False):
+        dest = Path(dest)
+        if dest.is_dir():
+            dest = dest / (name or f"degoo_{item_id}")
+        dest.write_bytes(corrupt)
+        return dest
+
+    mock = _mock_from_tree(tree, download=fake_download)
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    existing = outdir / "report.csv"
+    existing.write_bytes(b"precious existing data")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(
+            main, ["download", "/Web/Backups/private/report.csv", "-t", str(outdir), "--overwrite"]
+        )
+    assert result.exit_code == 1, result.output
+    assert existing.read_bytes() == b"precious existing data"
+
+
+def test_download_single_file_skip_existing(tmp_path):
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree, download=MagicMock())
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    (outdir / "report.csv").write_bytes(b"already here")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(
+            main, ["download", "/Web/Backups/private/report.csv", "-t", str(outdir), "--skip-existing"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "skip" in result.output.lower()
+    assert mock.download.call_count == 0
+
+
+def test_upload_logical_collision_refused(tmp_path):
+    """Uploading an existing logical name must not create an unresolvable duplicate."""
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    local = tmp_path / "report.csv"
+    local.write_text("second copy")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "already exists" in result.output
+    assert mock.upload.call_count == 0
+
+
+def test_upload_size_cap_refused(tmp_path):
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    mock = _mock_from_tree(tree, get_user_info=lambda: {"FileSizeLimit": "40"})
+    local = tmp_path / "report.csv"
+    local.write_bytes(b"0123456789")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "FileSizeLimit" in result.output
+    assert mock.upload.call_count == 0
+
+
+def test_upload_registration_mismatch_fails(tmp_path):
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    mock = _mock_from_tree(
+        tree,
+        upload=lambda fp, pid="0", **kw: "new-id-9",
+        get_user_info=lambda: {"FileSizeLimit": str(10**12)},
+    )
+    mock.get_item.side_effect = lambda i: {"ID": str(i), "Size": "1"}
+    local = tmp_path / "report.csv"
+    local.write_bytes(b"0123456789")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "registered with size" in result.output
+
+
+def test_share_vault_item_needs_allow_vault():
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        refused = _runner().invoke(main, ["share", "10"])
+        assert refused.exit_code == 1, refused.output
+        assert "--allow-vault" in refused.output
+        allowed = _runner().invoke(main, ["share", "10", "--allow-vault"])
+        assert allowed.exit_code == 0, allowed.output
+    assert mock.share.call_count == 1
+    # Revoking is never gated.
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        assert _runner().invoke(main, ["unshare", "10"]).exit_code == 0
+
+
+def test_trash_json_decorates_vault_names():
+    vault, tree, logical = _vault_tree()
+    stored = dict(tree.items["10"])
+    mock = _mock_from_tree(tree, list_trash=lambda *, limit=50: [stored])
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["trash", "--output", "json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["items"][0]["name"] == "report.csv"
+    assert payload["items"][0]["stored_name"].startswith("c1_")
+
+
+def test_search_no_server_skips_server_search():
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    mock.search.side_effect = AssertionError("server search must not run with --no-server")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(
+            main, ["search", "report", "--vault-scan", "/Web/Backups/private", "--no-server", "--output", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert [it["name"] for it in payload["vault_items"]] == ["report.csv"]
+
+
+def test_search_empty_scan_propagates_incomplete():
+    from cligoo.api import DegooAPIError
+
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    mock.search = lambda term, *, limit=50: []
+
+    def boom_list(parent_id="0", *, limit=None, order=None):
+        if str(parent_id) == "3":
+            raise DegooAPIError("listing unavailable")
+        return tree.list_dir(parent_id, limit=limit, order=order)
+
+    mock.list_dir.side_effect = boom_list
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(
+            main, ["search", "zzz-no-match", "--vault-scan", "/Web/Backups/private", "--output", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["vault_items"] == [] and payload["vault_incomplete"] is True
+
+
+def test_vault_keygen_refuses_symlink(tmp_path):
+    real = tmp_path / "real.key"
+    real.write_bytes(b"\x00" * 32)
+    link = tmp_path / "link.key"
+    link.symlink_to(real)
+    result = _runner().invoke(main, ["vault-keygen", "--out", str(link), "--force"])
+    assert result.exit_code == 1, result.output
+    assert "symlink" in result.output.lower()
+
+
+def test_vault_tempdir_dir_param(tmp_path):
+    from cligoo.vault import vault_tempdir
+
+    with vault_tempdir(dir=str(tmp_path)) as staging:
+        assert Path(staging).parent == tmp_path
+
+
+def test_item_json_uses_logical_path():
+    from cligoo.cli import _item_json
+
+    vault = _make_vault()
+    stored = encrypt_name(vault, "report.csv")
+    item = {"ID": "10", "Name": stored, "Category": 6, "Size": "100", "FilePath": f"/fake/{stored}"}
+    from cligoo.vault import decorate_item
+
+    decorated = decorate_item(item, vault, "report.csv", "/Web/Backups/private/report.csv")
+    payload = _item_json(decorated)
+    assert payload["name"] == "report.csv"
+    assert payload["path"] == "/Web/Backups/private/report.csv"
+    assert payload["stored_name"].startswith("c1_")

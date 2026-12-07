@@ -62,11 +62,35 @@ go over the wire. No separate pre/post command is required.
   names stay visible. No manifest file is needed: the same key file on
   another host restores everything (key loss = unrecoverable, by design).
 
+## Guarantee scope (v1)
+
+- AES-GCM authenticates every stored byte: tampered, truncated or wrong-key
+  data fails closed and never reaches the restore path. Uploads verify that
+  the registered entry is readable at the exact ciphertext size; failures and
+  storage-policy rejections are errors, never silent skips.
+- Item identity comes from the Degoo ID plus logical-name resolution. Names
+  and contents are authenticated independently per object: swapping two
+  *valid* blobs that share one key is not detected in v1. Cross-key and
+  bit-level tampering are detected.
+- Staging budget: each upload holds one ciphertext; each download can hold
+  one ciphertext plus one plaintext transiently; workers bound concurrency.
+  Ciphertext is staged on the destination filesystem (atomic publish) and
+  cleaned up per file; an interrupted run may leave staging files behind and
+  must be re-run (uploads are idempotent: logical folders are reused,
+  existing logical files are skipped).
+- Same logical names must not be created twice by hand: distinct stored
+  items decrypting to one name are treated as ambiguous and refused before
+  mutation. Re-uploads reuse/skip instead of duplicating.
+- Hidden on purpose: file sizes (+32 B), mtimes, tree shape. Plain bucket
+  names stay visible. No manifest file is needed: the same key file on
+  another host restores everything (key loss = unrecoverable, by design).
+
 ## Validation
 
 - `tests/test_vault.py`: name/content round-trips (unicode, empty, binary,
-  5 MiB streamed), wrong-key/unknown-version/traversal rejection,
+  3MiB streamed), wrong-key/unknown-version/traversal rejection,
   prefix-boundary matching, mocked upload/download SHA-256 equality,
-  logical skip-existing, cross-boundary mv refusal.
+  logical skip-existing, cross-boundary mv refusal, malformed-config refusal,
+  root/ancestor guards, ambiguous-name refusal, incomplete-walk failure.
 - Live transfer against an empty remote test root is still required before
   production use (no credentials in this environment); see PR description.

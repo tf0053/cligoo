@@ -23,10 +23,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `feed`/`trash`/`shared` show decrypted names where possible. Foreign or
   corrupt entries are shown untouched, never auto-migrated. JSON surfaces
   logical `name` plus `stored_name`/`vault`. See `docs/VAULT_DESIGN.md`.
-- **33 vault tests** (`tests/test_vault.py`): name/content round-trips
+- **54 vault tests** (`tests/test_vault.py`): name/content round-trips
   (unicode, empty, binary, 3 MiB streamed), wrong-key/unknown-version/
   traversal rejection, prefix-boundary matching, mocked upload/download
-  SHA-256 equality, logical skip-existing, boundary refusals.
+  SHA-256 equality, logical skip-existing, boundary refusals, plus review
+  follow-ups (malformed config, root/ancestor guards, foreign ancestry,
+  ambiguous names, incomplete walks, collision/registration/size policies,
+  ciphertext sharing, symlink refusal).
+
+### Fixed (review follow-ups)
+
+- Malformed TOML or bad `[[vault]]` shapes now fail closed (`ConfigError`;
+  `save_config` refuses to clobber unreadable configs) instead of silently
+  disabling vaults. World-readable key files warn once per process.
+- The interactive shell re-invokes itself (`sys.executable -m cligoo`, new
+  `cligoo.__main__`) instead of a `PATH` binary, and rebases relative
+  `--dest`/`--vault-scan` to the shell CWD.
+- Recursive uploads re-classify every level against the registry and refuse
+  outside→vault crossings; re-uploads reuse logical folders and skip existing
+  logical files. Single-file collisions are refused.
+- Vault roots decorate consistently by path and ID; root/ancestor
+  move/rename/delete is refused; foreign IDs surface as foreign, not
+  plaintext; ambiguous logical names fail closed; `mv` validates the new name
+  before moving and reports partial move/rename failures.
+- Recursive downloads enter vault context at root transitions, fetch all
+  pages, report incomplete walks as failures, stage on the destination
+  filesystem, reserve restore targets atomically, honor single-file
+  `--skip-existing`, keep corrupt downloads (even `--overwrite`) away from
+  existing files, and refuse symlink escapes. Overlay lookup decides
+  file-vs-folder; CDN downloads retry transient failures.
+- Upload storage-policy rejections are failures (only confirmed dedup
+  skips); vault uploads verify the registered entry at the exact ciphertext
+  size and enforce `FileSizeLimit` pre-upload.
+- `ls`/`tree` walks enter vaults below the start path; JSON `path` is the
+  logical path for vault entries; `trash -o json` decorates names; `search`
+  gains `--no-server` and propagates incomplete scans; vault `share` needs
+  `--allow-vault`; `vault-keygen` refuses symlinks.
+- Alternate install lists (`requirements.txt`, `setup.py`) now include
+  `cryptography>=41`.
 
 ## [0.1.1] — 2026-03-15
 

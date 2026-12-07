@@ -235,10 +235,12 @@ cligoo search "report" --vault-scan /Web/Backups/private   # scan decrypted name
 | --- | --- |
 | `-n N`, `--limit N` | Maximum results to return |
 | `--vault-scan PATH` | Also scan decrypted (logical) names under vault PATH client-side |
+| `--no-server` | Skip the server search (requires `--vault-scan`; never sends the term to Degoo) |
 | `-o`, `--output` | Output format: `table` (default) or `json` |
 
 > Server search cannot match encrypted names. When vaults are configured a
 > notice is shown; use `--vault-scan PATH` for a recursive logical-name scan.
+> An incomplete local scan is reported as a failure, not an empty result.
 
 ### `cligoo cd [PATH]`
 
@@ -592,7 +594,12 @@ Share an item. Optionally specify one or more usernames to share with directly.
 ```bash
 cligoo share /Web/report.pdf
 cligoo share 123456789 alice bob
+cligoo share /Web/Backups/private/report.csv --allow-vault   # ciphertext sharing, explicit
 ```
+
+> Sharing a vault item only grants access to the encrypted bytes — recipients
+> without the vault key cannot read it. Refused without `--allow-vault`.
+> `unshare` is always allowed.
 
 ### `cligoo unshare <PATH|ID>`
 
@@ -697,10 +704,17 @@ cligoo download /Web/Backups/private/data/report.csv -t ./restore
 
 Transparent commands: `upload`, `download` (single + `-r`), `ls`, `tree`,
 `info`, `mkdir`, `cd`/`pwd`/completion, `rm`, and same-vault `mv`/`cp`/`rename`.
-`search` needs `--vault-scan PATH` to match encrypted names. Moves/copies
-across a vault boundary are refused (re-encrypt via download + upload).
+`search` needs `--vault-scan PATH` to match encrypted names (`--no-server` for
+a local-only scan). Moves/copies across a vault boundary are refused
+(re-encrypt via download + upload); vault roots and their ancestors cannot be
+moved, renamed or deleted while configured. Re-uploads reuse existing logical
+folders and skip existing logical files instead of duplicating; colliding or
+ambiguous logical names are refused before any write. Uploads verify the
+registered ciphertext size and the account `FileSizeLimit` before staging.
 `feed`/`trash`/`shared` show decrypted names where possible. Foreign items
-written by other clients are shown untouched, never auto-migrated.
+written by other clients are shown untouched, never auto-migrated. `share` of
+a vault item needs `--allow-vault` (ciphertext sharing); `unshare` is always
+allowed.
 
 JSON keeps `name` logical and adds `stored_name` + `vault`; `size_bytes` is
 always stored (encrypted, +32 B) bytes.

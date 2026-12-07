@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -133,6 +134,9 @@ def _item_json(item: dict) -> dict:
         }
     if item.get("_LogicalPath"):
         data["logical_path"] = item["_LogicalPath"]
+        # Consumers address vault entries by logical path; the server FilePath
+        # below is a stored (encrypted) path and is not usable for that.
+        data["path"] = item["_LogicalPath"]
     if item.get("_VaultStatus"):
         data["vault_status"] = item["_VaultStatus"]
     return data
@@ -163,6 +167,8 @@ def _collect_tree_flat(
     current_depth: int,
     limit: int,
     _vault: Optional["Vault"] = None,
+    _registry: Optional["VaultRegistry"] = None,
+    _root_ids: Optional[dict[str, "Vault"]] = None,
 ) -> tuple[list, bool]:
     """Recursively collect all items under parent_id as a flat list with full paths.
 
@@ -172,7 +178,8 @@ def _collect_tree_flat(
 
     When *_vault* is set, *parent_path* is a logical path and children are
     shown with logical names (foreign/corrupt entries keep raw names and are
-    walked without vault context).
+    walked without vault context).  ``_root_ids`` lets a walk that starts
+    above a vault enter vault context at the root transition.
     """
     from .vault import decorate_child
 
@@ -188,8 +195,12 @@ def _collect_tree_flat(
     incomplete = len(children) >= limit
     for child in children:
         if _vault is not None:
-            child, status = decorate_child(_vault_registry(), _vault, child, parent_path)
+            child, status = decorate_child(
+                _registry if _registry is not None else _vault_registry(), _vault, child, parent_path
+            )
             child_vault = _vault if status == "ok" else None
+        elif _registry is not None and str(child.get("ID", "")) in (_root_ids or {}):
+            child_vault = (_root_ids or {})[str(child["ID"])]
         else:
             child_vault = None
         child_path = parent_path.rstrip("/") + "/" + child.get("Name", "")
@@ -198,8 +209,19 @@ def _collect_tree_flat(
         result.append(entry)
         child_id = str(child.get("ID") or "")
         if child.get("Category", 0) in FOLDER_CATEGORIES and child_id:
+            # On a root transition from above, the vault remote — not the
+            # spelled ancestor path — is the logical parent below.
+            next_parent = child_vault.remote if (child_vault is not None and _vault is None) else child_path
             sub, sub_incomplete = _collect_tree_flat(
-                client, child_id, child_path, max_depth, current_depth + 1, limit, _vault=child_vault
+                client,
+                child_id,
+                next_parent,
+                max_depth,
+                current_depth + 1,
+                limit,
+                _vault=child_vault,
+                _registry=_registry,
+                _root_ids=_root_ids,
             )
             result.extend(sub)
             if sub_incomplete:
@@ -753,10 +775,12 @@ def cd(path: str):
     abs_path = path if path.startswith("/") else _to_absolute(path)
     norm = "/" + abs_path.strip("/")
     try:
+        # Always resolve the same absolute path that is persisted below —
+        # resolving the raw argument could select a different folder.
         if registry and registry.find(norm):
             item = _vault_mod.resolve_logical(client, registry, norm)
         else:
-            item = client.resolve_path(path)
+            item = client.resolve_path(norm)
     except (DegooAPIError, _vault_mod.VaultError) as e:
         _err(e)
         raise SystemExit(1)
@@ -876,11 +900,21 @@ def ls(
 
     # ── Effective depth (--recursive overrides depth default of 0) ───────────
     effective_depth = 99 if (recursive and depth == 0) else depth
+    # Root transitions let ancestor-started walks enter vaults below them.
+    root_ids = _vault_root_ids_safe(client, registry) if registry and effective_depth > 0 else {}
 
     # JSON + recursive: walk the tree directly; skip the flat list_dir call
     if _want_json(output_format) and effective_depth > 0:
         all_items, incomplete = _collect_tree_flat(
-            client, parent_id, display_path, effective_depth, 0, limit, _vault=vault_here
+            client,
+            parent_id,
+            display_path,
+            effective_depth,
+            0,
+            limit,
+            _vault=vault_here,
+            _registry=registry,
+            _root_ids=root_ids,
         )
         console.print(
             _json_output({"path": display_path, "items": all_items, "count": len(all_items), "incomplete": incomplete})
@@ -943,6 +977,8 @@ def ls(
             limit=limit,
             _vault=vault_here,
             _rel_path=display_path,
+            _registry=registry,
+            _root_ids=root_ids,
         )
         console.print(tree)
     elif long:
@@ -1035,8 +1071,20 @@ def tree(path: Optional[str], depth: int, limit: int, output_format: Optional[st
             # (e.g. /Web/Photos/img.jpg not /Photos/img.jpg).
             root_path = "/" + abs_path.strip("/")
 
+    root_ids = _vault_root_ids_safe(client, registry) if registry else {}
+
     if _want_json(output_format):
-        items_flat, incomplete = _collect_tree_flat(client, parent_id, root_path, depth, 0, limit, _vault=vault_here)
+        items_flat, incomplete = _collect_tree_flat(
+            client,
+            parent_id,
+            root_path,
+            depth,
+            0,
+            limit,
+            _vault=vault_here,
+            _registry=registry,
+            _root_ids=root_ids,
+        )
         console.print(
             _json_output({"root": root_name, "items": items_flat, "count": len(items_flat), "incomplete": incomplete})
         )
@@ -1053,6 +1101,8 @@ def tree(path: Optional[str], depth: int, limit: int, output_format: Optional[st
         limit=limit,
         _vault=vault_here,
         _rel_path=root_path,
+        _registry=registry,
+        _root_ids=root_ids,
     )
     console.print(rich_tree)
 
@@ -1067,6 +1117,8 @@ def _build_tree(
     limit: int = 200,
     _vault: Optional["Vault"] = None,
     _rel_path: str = "",
+    _registry: Optional["VaultRegistry"] = None,
+    _root_ids: Optional[dict[str, "Vault"]] = None,
 ):
     if current_depth >= max_depth:
         return
@@ -1080,8 +1132,12 @@ def _build_tree(
     for it in items:
         child_vault = None
         if _vault is not None:
-            it, status = decorate_child(_vault_registry(), _vault, it, _rel_path)
+            it, status = decorate_child(
+                _registry if _registry is not None else _vault_registry(), _vault, it, _rel_path
+            )
             child_vault = _vault if status == "ok" else None
+        elif _registry is not None and str(it.get("ID", "")) in (_root_ids or {}):
+            child_vault = (_root_ids or {})[str(it["ID"])]
         cat = it.get("Category", 0)
         icon = _category_icon(cat)
         # Vault markers contain brackets ("[foreign]") — escape so Rich never
@@ -1111,7 +1167,13 @@ def _build_tree(
         child = node.add(label)
 
         if cat in FOLDER_CATEGORIES:
-            child_rel = (_rel_path.rstrip("/") + "/" + it.get("Name", "")) if _vault is not None else ""
+            if child_vault is not None and _vault is None:
+                # Root transition from above: the vault remote is the logical parent.
+                next_rel = child_vault.remote
+            elif _vault is not None:
+                next_rel = _rel_path.rstrip("/") + "/" + it.get("Name", "")
+            else:
+                next_rel = ""
             _build_tree(
                 client,
                 child,
@@ -1121,7 +1183,9 @@ def _build_tree(
                 long=long,
                 limit=limit,
                 _vault=child_vault,
-                _rel_path=child_rel,
+                _rel_path=next_rel,
+                _registry=_registry,
+                _root_ids=_root_ids,
             )
 
 
@@ -1356,21 +1420,32 @@ def _vault_scan_names(
     metavar="PATH",
     help="Also scan logical (decrypted) names under vault PATH client-side.",
 )
+@click.option(
+    "--no-server",
+    is_flag=True,
+    help="Skip the server search (local-only scan; avoids sending the term to Degoo).",
+)
 @_OUTPUT_OPTION
-def search(term: str, limit: int, vault_scan: Optional[str], output_format: Optional[str]):
+def search(term: str, limit: int, vault_scan: Optional[str], no_server: bool, output_format: Optional[str]):
     """Search for files by name or content.
 
     Server-side search cannot match encrypted (vault) names.  When vaults are
     configured a notice is shown; use --vault-scan PATH to scan decrypted
-    names under a vault path instead.
+    names under a vault path instead.  Combine with --no-server for a
+    local-only scan that never sends the term to Degoo.
     """
     client = _client()
     registry = _vault_registry()
-    try:
-        items = client.search(term, limit=limit)
-    except DegooAPIError as e:
-        _err(e)
+    if no_server and vault_scan is None:
+        _err("--no-server requires --vault-scan PATH")
         raise SystemExit(1)
+    items: list[dict] = []
+    if not no_server:
+        try:
+            items = client.search(term, limit=limit)
+        except DegooAPIError as e:
+            _err(e)
+            raise SystemExit(1)
     items = [_decorate_any(registry, it) for it in items]
 
     from .vault import present_name
@@ -1388,10 +1463,12 @@ def search(term: str, limit: int, vault_scan: Optional[str], output_format: Opti
             payload: dict = {"term": term, "items": [], "count": 0}
             if registry or vault_scan is not None:
                 payload["vault_items"] = []
-                payload["vault_incomplete"] = False
+                payload["vault_incomplete"] = vault_incomplete
             console.print(_json_output(payload))
             return
         console.print("[dim]  No results found.[/dim]")
+        if vault_incomplete:
+            console.print("[dim]  vault scan incomplete — some folders could not be listed.[/dim]")
         if registry:
             console.print(
                 "[dim]  Note: server search cannot match encrypted names — "
@@ -1658,6 +1735,38 @@ def _upload_one(
         raise RuntimeError(str(e)) from e
 
 
+def _refuse_upload_crossing(
+    local_roots: list[Path],
+    abs_dest: str,
+    registry: "VaultRegistry",
+) -> None:
+    """Preflight: refuse a recursive upload whose tree would enter a vault.
+
+    Runs before any remote mkdir, so a destination outside a vault can never
+    grow an encrypted subtree by accident.  The per-level check inside
+    :func:`_collect_upload_tasks` remains as defense in depth.
+    """
+    from . import vault as _vault_mod
+
+    for root in local_roots:
+        if not root.is_dir():
+            continue
+        # The local root itself maps to abs_dest/<root.name> (it is created there).
+        base = abs_dest.rstrip("/") + "/" + root.name
+        for dirpath, _dirnames, _filenames in os.walk(root, followlinks=False):
+            rel = Path(dirpath).relative_to(root).as_posix()
+            logical = base if rel == "." else base + "/" + rel
+            match = registry.find(logical)
+            # The root itself is included: growing or shadowing it from an
+            # outside-tree upload is refused like any deeper crossing.
+            if match is not None:
+                raise _vault_mod.VaultBoundaryError(
+                    f"Refusing to upload {dirpath} to {logical}: it is inside vault "
+                    f"{match[0].remote} but the upload destination is outside it. Target the "
+                    "vault path directly (e.g. -t with the vault remote) instead."
+                )
+
+
 def _enforce_vault_size_cap(
     client: "DegooClient",
     vault: "Vault",
@@ -1816,10 +1925,14 @@ def _collect_upload_tasks(
         logical_here = _logical_parent.rstrip("/") + "/" + local_dir.name
         match = _registry.find(logical_here)
         if match is not None and _vault is None:
+            # Even creating the vault root itself is refused here: the root is
+            # a plaintext entry point (`mkdir` it first), and silently growing
+            # or shadowing it from an outside-tree upload hides user intent.
             raise _vault_mod.VaultBoundaryError(
-                f"Refusing to upload {local_dir} to {logical_here}: it is inside vault "
-                f"{match[0].remote} but the upload destination is outside it. Target the "
-                "vault path directly (e.g. -t with the vault remote) instead."
+                f"Refusing to upload {local_dir} to {logical_here}: it is the vault root or "
+                f"inside vault {match[0].remote} but the upload destination is outside it. "
+                "Create the root with `mkdir` if needed, then target the vault path "
+                "directly (e.g. -t with the vault remote)."
             )
         if _vault is not None and (match is None or match[0].remote != _vault.remote):
             raise _vault_mod.VaultBoundaryError(
@@ -2022,6 +2135,15 @@ def upload(
                 _err(e)
                 raise SystemExit(1)
 
+    # Preflight: an outside-vault recursive upload must never grow an
+    # encrypted subtree by accident — refuse before any remote mkdir.
+    if registry and vault_dest is None and abs_dest_logical is not None and recursive:
+        try:
+            _refuse_upload_crossing([Path(f) for f in files], abs_dest_logical, registry)
+        except _vault_mod.VaultError as e:
+            _err(e)
+            raise SystemExit(1)
+
     # ── Collect all file tasks (dir creation happens here, sequentially) ──────
     all_tasks: list[tuple[Path, str, Optional[str]]] = []
     vault_names: dict[int, str] = {}  # id(task) -> stored remote name (vault only)
@@ -2055,7 +2177,7 @@ def upload(
             if vault_dest is not None:
                 # Refuse logical duplicates outright: random stored names could
                 # never be told apart from the existing entry afterwards.
-                logical = name if len(files) == 1 else p.name
+                logical = (name or p.name) if len(files) == 1 else p.name
                 try:
                     if _vault_mod.find_all_by_logical(client, parent_id, vault_dest, logical):
                         _err(
@@ -2667,6 +2789,19 @@ def _vault_for_root(registry: Optional["VaultRegistry"], root: Optional[str]) ->
     return None
 
 
+def _vault_root_ids_safe(client: "DegooClient", registry: Optional["VaultRegistry"]) -> dict[str, "Vault"]:
+    """Map vault-root IDs to vaults, tolerating unresolvable roots; fatal on vault errors."""
+    from . import vault as _vault_mod
+
+    if not registry:
+        return {}
+    try:
+        return _vault_mod.vault_root_ids(client, registry)
+    except _vault_mod.VaultError as e:
+        _err(e)
+        raise SystemExit(1)
+
+
 def _refuse_vault_structure_source(
     client: "DegooClient",
     registry: Optional["VaultRegistry"],
@@ -3158,6 +3293,9 @@ def trash(limit: int, output_format: Optional[str]):
         console.print("[dim]  Recycle bin is empty.[/dim]")
         return
 
+    from .vault import present_name
+
+    items = [_decorate_any(_vault_registry(), it) for it in items]
     total_bytes = sum(int(it.get("Size") or 0) for it in items)
 
     if _want_json(output_format):
@@ -3177,10 +3315,6 @@ def trash(limit: int, output_format: Optional[str]):
     table.add_column("Type", justify="center")
     table.add_column("Name")
     table.add_column("Size", justify="right")
-
-    from .vault import present_name
-
-    items = [_decorate_any(_vault_registry(), it) for it in items]
 
     for it in items:
         cat = it.get("Category", 0)
@@ -3344,10 +3478,43 @@ def shared(limit: int, long: bool, output_format: Optional[str]):
 @main.command()
 @click.argument("item_id")
 @click.argument("usernames", nargs=-1)
+@click.option(
+    "--allow-vault",
+    is_flag=True,
+    help="Confirm sharing a vault item (recipients get ciphertext, not plaintext).",
+)
 @_OUTPUT_OPTION
-def share(item_id: str, usernames: tuple[str, ...], output_format: Optional[str]):
-    """Share an item (optionally with specific users)."""
+def share(item_id: str, usernames: tuple[str, ...], allow_vault: bool, output_format: Optional[str]):
+    """Share an item (optionally with specific users).
+
+    Sharing a vault item only grants access to the encrypted bytes — recipients
+    without the vault key cannot read it.  Refused without --allow-vault.
+    Revoking via ``unshare`` is always allowed.
+    """
+    from . import vault as _vault_mod
+
     client = _client()
+    registry = _vault_registry()
+    if registry:
+        try:
+            if item_id.lstrip("-").isdigit():
+                owner = _vault_mod.vault_contains_id(client, registry, item_id)
+            else:
+                _id, _item = _resolve_item(client, item_id)
+                owner = _vault_for_root(registry, _item.get("_VaultRoot"))
+        except SystemExit:
+            raise
+        except _vault_mod.VaultError as e:
+            _err(e)
+            raise SystemExit(1)
+        if owner is not None and not allow_vault:
+            _err(
+                f"Refusing to share vault item {item_id} (vault {owner.remote}): recipients would "
+                "receive ciphertext, not readable files. Pass --allow-vault to confirm ciphertext "
+                "sharing, or download + re-upload outside the vault and share that copy. "
+                "Revoking with `unshare` is unaffected."
+            )
+            raise SystemExit(1)
     try:
         client.share(item_id, list(usernames) if usernames else None)
         if _want_json(output_format):
@@ -3612,11 +3779,25 @@ def vault_keygen(out_path: str, force: bool, output_format: Optional[str]) -> No
     from .vault import key_fingerprint
 
     path = Path(os.path.expanduser(os.path.expandvars(out_path)))
+    if path.is_symlink():
+        # Never write through a symlink: it could redirect the key elsewhere.
+        _err(f"Refusing to write key through symlink: {path}")
+        raise SystemExit(1)
     if path.exists() and not force:
         _err(f"Key file already exists: {path} (use --force to overwrite)")
         raise SystemExit(1)
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError as e:  # pragma: no cover — narrow symlink race
+        _err(f"Refusing to write key: {path} changed under us ({e})")
+        raise SystemExit(1)
+    except OSError as e:
+        _err(f"Cannot write key file {path}: {e}")
+        raise SystemExit(1)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(secrets.token_bytes(32))

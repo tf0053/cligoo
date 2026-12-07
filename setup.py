@@ -6,6 +6,7 @@ setup(
     package_dir={"": "src"},
     packages=find_packages(where="src"),
     install_requires=[
+        "cryptography>=41",
         "httpx>=0.25",
         "rich>=13.0",
         "click>=8.0",
