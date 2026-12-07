@@ -629,10 +629,21 @@ def test_download_numbered_copy_no_conflict(tmp_path):
 
 
 def test_download_cat6_no_url_requires_r(tmp_path):
-    """Category=6 items without a URL are treated as folders; -r required."""
+    """Category=6 items without a URL are treated as folders; -r required.
+
+    The listing URL is often absent, so a fresh overlay lookup decides: no URL
+    there either means a real folder placeholder.
+    """
     mock = _mock_client()
     # Degoo API returns Cat=6 (Document) with no URL for some folder types
     mock.resolve_path.return_value = {
+        "ID": "111",
+        "Name": "Backup",
+        "Category": 6,
+        "Size": "0",
+        "URL": "",
+    }
+    mock.get_item.return_value = {
         "ID": "111",
         "Name": "Backup",
         "Category": 6,
@@ -652,12 +663,37 @@ def test_download_cat6_no_url_recursive_lists_children(tmp_path):
     folder = {"ID": "111", "Name": "Backup", "Category": 6, "Size": "0", "URL": ""}
     child = {"ID": "998", "Name": "db.sql", "Category": 6, "Size": "5000", "URL": "https://cdn/db"}
     mock.resolve_path.return_value = folder
+    mock.get_item.return_value = folder
     mock.list_dir.return_value = [child]
     mock.download.return_value = tmp_path / "Backup" / "db.sql"
     with _patch_client(mock):
         result = _runner().invoke(main, ["download", "/Web/Backup", "--dest", str(tmp_path), "-r"])
     assert result.exit_code == 0, result.output
     mock.list_dir.assert_called()
+    mock.download.assert_called_once()
+
+
+def test_download_cat6_no_listing_url_but_overlay_url_is_file(tmp_path):
+    """A listing without URL is a file when the overlay lookup has a URL."""
+    mock = _mock_client()
+    mock.resolve_path.return_value = {
+        "ID": "999",
+        "Name": "photo.jpg",
+        "Category": 6,
+        "Size": "100",
+        "URL": "",
+    }
+    mock.get_item.return_value = {
+        "ID": "999",
+        "Name": "photo.jpg",
+        "Category": 6,
+        "Size": "100",
+        "URL": "https://cdn.example.com/photo.jpg",
+    }
+    mock.download.return_value = tmp_path / "photo.jpg"
+    with _patch_client(mock):
+        result = _runner().invoke(main, ["download", "/Web/photo.jpg", "--dest", str(tmp_path)])
+    assert result.exit_code == 0, result.output
     mock.download.assert_called_once()
 
 

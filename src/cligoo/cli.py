@@ -29,6 +29,7 @@ Usage:
 from __future__ import annotations
 
 import json
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -2088,6 +2089,31 @@ def _download_one(
         raise RuntimeError(str(e)) from e
 
 
+_RESTORE_RESERVE_LOCK = threading.Lock()
+
+
+def _reserve_restore_path(dest: Path, *, overwrite: bool) -> tuple[Path, bool]:
+    """Atomically claim a restore target; returns ``(final_path, reserved)``.
+
+    Without *overwrite*, the winning worker creates an empty placeholder so a
+    concurrent worker picks a numbered copy instead of overwriting it — the
+    placeholder is replaced atomically by the real content.  *reserved* tells
+    the caller whether it owns a placeholder that must be removed on failure.
+    """
+    from .api import DegooClient as _DegooClient
+
+    with _RESTORE_RESERVE_LOCK:
+        if overwrite:
+            return dest, False
+        candidate = _DegooClient._unique_local_path(dest)
+        try:
+            candidate.touch(exist_ok=False)
+        except FileExistsError:  # pragma: no cover — lost a race inside the lock
+            candidate = _DegooClient._unique_local_path(dest)
+            candidate.touch(exist_ok=False)
+        return candidate, True
+
+
 def _download_one_vault(
     client: "DegooClient",
     vault: "Vault",
@@ -2095,7 +2121,6 @@ def _download_one_vault(
     logical_name: str,
     local_dest: Path,
     progress: Any,
-    staging: Path,
     *,
     name_override: Optional[str] = None,
     overall_advance: Optional[Any] = None,
@@ -2103,24 +2128,27 @@ def _download_one_vault(
 ) -> Path:
     """Download an encrypted file, verify it, then restore the logical file.
 
-    The ciphertext lands in *staging*; it is decrypted to a temp file whose
-    GCM tag is verified before the result is moved to its final logical name
-    (atomic rename — a failed/corrupt download never touches existing files).
+    Staging lives on the destination filesystem so the final publish is an
+    atomic rename on one filesystem.  The ciphertext is decrypted to a temp
+    file whose GCM tag is verified before that rename — a corrupt download
+    (even with ``--overwrite``) never touches the existing file.
     """
     import secrets as _secrets
 
     from . import vault as _vault_mod
-    from .api import DegooClient as _DegooClient
 
     final_name = name_override or logical_name
     _vault_mod._check_logical_component(final_name)
     dest = Path(local_dest)
     if dest.is_dir():
         dest = dest / final_name
+    # Refuse symlink escapes: the final file must stay inside the real dest dir.
+    anchor = (dest if dest.is_dir() else dest.parent).resolve()
     if not dest.parent.exists():
         raise RuntimeError(f"Destination directory does not exist: {dest.parent}")
-    if not overwrite:
-        dest = _DegooClient._unique_local_path(dest)
+    dest, reserved = _reserve_restore_path(dest, overwrite=overwrite)
+    if dest.resolve().parent != anchor and anchor not in dest.resolve().parents:
+        raise RuntimeError(f"Refusing to restore outside the destination tree: {dest}")
 
     display = name_override or logical_name
     task_id = progress.add_task(f"↓ {display}", total=None)
@@ -2135,29 +2163,33 @@ def _download_one_vault(
                 overall_advance(delta)
                 last[0] = downloaded
 
-    stored_tmp = staging / f"dl-{_secrets.token_hex(8)}.bin"
-    plain_tmp = staging / f"pt-{_secrets.token_hex(8)}.bin"
-    try:
-        client.download(item_id, stored_tmp.parent, name=stored_tmp.name, progress_callback=cb, overwrite=True)
-        try:
-            _vault_mod.decrypt_file(vault, stored_tmp, plain_tmp)
-        except _vault_mod.VaultError as e:
-            progress.remove_task(task_id)
-            raise RuntimeError(str(e)) from e
-        import os as _os
-
-        _os.replace(plain_tmp, dest)
-        progress.remove_task(task_id)
-        return dest
-    except (DegooAPIError, FileNotFoundError) as e:
-        progress.remove_task(task_id)
-        raise RuntimeError(str(e)) from e
-    finally:
-        for tmp in (stored_tmp, plain_tmp):
+    def _cleanup_placeholder() -> None:
+        if reserved:
             try:
-                tmp.unlink(missing_ok=True)
+                if dest.exists() and dest.stat().st_size == 0:
+                    dest.unlink()
             except OSError:
                 pass
+
+    try:
+        with _vault_mod.vault_tempdir(dir=str(anchor)) as staging:
+            stored_tmp = Path(staging) / f"dl-{_secrets.token_hex(8)}.bin"
+            plain_tmp = Path(staging) / f"pt-{_secrets.token_hex(8)}.bin"
+            client.download(item_id, stored_tmp.parent, name=stored_tmp.name, progress_callback=cb, overwrite=True)
+            try:
+                _vault_mod.decrypt_file(vault, stored_tmp, plain_tmp)
+            except _vault_mod.VaultError as e:
+                _cleanup_placeholder()
+                raise RuntimeError(str(e)) from e
+            import os as _os
+
+            _os.replace(plain_tmp, dest)
+        progress.remove_task(task_id)
+        return dest
+    except (DegooAPIError, FileNotFoundError, OSError) as e:
+        progress.remove_task(task_id)
+        _cleanup_placeholder()
+        raise RuntimeError(str(e)) from e
 
 
 def _collect_download_tasks(
@@ -2169,59 +2201,91 @@ def _collect_download_tasks(
     _log_console: "Any" = None,
     _vault: Optional["Vault"] = None,
     _logical_parent: str = "",
-) -> list[tuple[str, str, Path, int]]:
-    """Recursively create local dirs and return ``[(item_id, item_name, local_dest_dir, size)]``.
+    _registry: Optional["VaultRegistry"] = None,
+    _root_ids: Optional[dict[str, "Vault"]] = None,
+    _local_root: Optional[Path] = None,
+) -> tuple[list[tuple[str, str, Path, int, Optional["Vault"]]], bool]:
+    """Recursively collect tasks; returns ``(tasks, incomplete)``.
+
+    Each task is ``(item_id, item_name, local_dest_dir, size, vault|None)``
+    where *vault* is the vault that file must be decrypted with (``None`` for
+    raw downloads).  *incomplete* is True when a listing failed partway, so the
+    caller can report a partial restore instead of silent success.
 
     If *skip_existing* is True, files already present on disk are omitted.
     Pass *_log_console* = ``err_console`` to keep mkdir/skip logs off stdout in
     JSON mode.
 
-    When *_vault* is set, remote children are decrypted to logical names and
-    local directories/files use those logical names (foreign/corrupt entries
-    are listed rawly but walked without vault context and never auto-renamed).
+    ``_root_ids`` maps known vault-root IDs to their vault so a walk that
+    starts *above* a vault enters vault context at the root transition instead
+    of saving ciphertext under stored names.  Foreign/corrupt entries are
+    carried with ``vault=None`` and downloaded raw — never decrypted, never
+    renamed.  Local directories that escape the destination tree through a
+    symlink raise :class:`RuntimeError`.
     """
     from .vault import decorate_child
 
     local_folder = local_dest / folder_name
     local_folder.mkdir(parents=True, exist_ok=True)
+    root_real = _local_root or local_dest.resolve()
+    resolved_folder = local_folder.resolve()
+    if resolved_folder != root_real and root_real not in resolved_folder.parents:
+        raise RuntimeError(f"Refusing to restore outside the destination tree: {local_folder}")
     (_log_console or console).print(f"  [blue]mkdir[/blue] {local_folder}")
 
-    tasks: list[tuple[str, str, Path, int]] = []
+    tasks: list[tuple[str, str, Path, int, Optional["Vault"]]] = []
+    incomplete = False
     try:
-        children = client.list_dir(folder_id)
+        # limit=None fetches every page: a capped listing would silently drop files.
+        children = client.list_dir(folder_id, limit=None)
     except DegooAPIError as e:
         _err(f"Could not list {folder_name}: {e}")
-        return tasks
+        return tasks, True
 
+    registry = _registry if _registry is not None else _vault_registry()
     for item in children:
-        child_vault = None
+        child_vault = _vault
         if _vault is not None:
-            item, status = decorate_child(_vault_registry(), _vault, item, _logical_parent)
+            item, status = decorate_child(registry, _vault, item, _logical_parent)
             child_vault = _vault if status == "ok" else None
             logical_parent = item.get("_LogicalPath", _logical_parent)
+        elif registry is not None and str(item.get("ID", "")) in (_root_ids or {}):
+            # Transition into a vault root reached from above.
+            child_vault = (_root_ids or {})[str(item["ID"])]
+            item = dict(item)
+            item["_VaultRoot"] = child_vault.remote
+            item["_IsVaultRoot"] = True
+            item["_LogicalPath"] = child_vault.remote
+            logical_parent = child_vault.remote
         else:
+            child_vault = None
             logical_parent = ""
         logical_name = item["Name"]
         if client.is_folder(item):
-            tasks.extend(
-                _collect_download_tasks(
-                    client,
-                    str(item["ID"]),
-                    logical_name,
-                    local_folder,
-                    skip_existing,
-                    _log_console=_log_console,
-                    _vault=child_vault,
-                    _logical_parent=logical_parent,
-                )
+            # A vault root reached from above keeps its plaintext entry name
+            # locally; anything below it uses logical names.
+            sub, sub_incomplete = _collect_download_tasks(
+                client,
+                str(item["ID"]),
+                logical_name,
+                local_folder,
+                skip_existing,
+                _log_console=_log_console,
+                _vault=child_vault,
+                _logical_parent=logical_parent,
+                _registry=registry,
+                _root_ids=_root_ids,
+                _local_root=root_real,
             )
+            tasks.extend(sub)
+            incomplete = incomplete or sub_incomplete
         else:
             if skip_existing and (local_folder / logical_name).exists():
                 (_log_console or console).print(f"  [dim]skip[/dim] {logical_name} (already exists)")
                 continue
             size = int(item.get("Size") or 0)
-            tasks.append((str(item["ID"]), logical_name, local_folder, size))
-    return tasks
+            tasks.append((str(item["ID"]), logical_name, local_folder, size, child_vault))
+    return tasks, incomplete
 
 
 @main.command()
@@ -2275,29 +2339,51 @@ def download(
 
     # ── Collect all file tasks (folder walk + local mkdir happens here) ────────
     # all_tasks: (item_id, item_name, local_dest_dir, name_override, size, vault|None)
+    registry = _vault_registry()
+    try:
+        root_ids = _vault_mod.vault_root_ids(client, registry) if registry else {}
+    except _vault_mod.VaultError as e:
+        _err(e)
+        raise SystemExit(1)
     all_tasks: list[tuple[str, str, Path, Optional[str], int, Optional["Vault"]]] = []
+    incomplete_walk = False
     for item_arg in items:
         item_id, item = _resolve_item(client, item_arg)
-        item_vault = _vault_for_root(_vault_registry(), item.get("_VaultRoot"))
-        # Treat as folder if: Category is a folder type, OR item has no download
-        # URL (Degoo sometimes returns Category=Document for folders created via
-        # the API when the inferred type doesn't match FOLDER_CATEGORIES).
-        looks_like_folder = client.is_folder(item) or not item.get("URL")
+        item_vault = _vault_for_root(registry, item.get("_VaultRoot"))
+        # Treat as folder if: Category is a folder type, OR a fresh overlay
+        # lookup still shows no download URL (listing URLs are often absent;
+        # the raw downloader obtains them from GetOverlay4).
+        if client.is_folder(item):
+            looks_like_folder = True
+        elif item.get("URL"):
+            looks_like_folder = False
+        else:
+            try:
+                looks_like_folder = not client.get_item(item_id).get("URL")
+            except DegooAPIError:
+                looks_like_folder = True
         if looks_like_folder:
             if not recursive:
                 _err(f"{item_arg} is a folder — use -r / --recursive to download it")
                 raise SystemExit(1)
-            sub = _collect_download_tasks(
-                client,
-                item_id,
-                item["Name"],
-                dest_path,
-                skip_existing,
-                _log_console=err_console if _want_json(output_format) else None,
-                _vault=item_vault,
-                _logical_parent=item.get("_LogicalPath", ""),
-            )
-            all_tasks.extend((iid, iname, idest, None, sz, item_vault) for iid, iname, idest, sz in sub)
+            try:
+                sub, sub_incomplete = _collect_download_tasks(
+                    client,
+                    item_id,
+                    item["Name"],
+                    dest_path,
+                    skip_existing,
+                    _log_console=err_console if _want_json(output_format) else None,
+                    _vault=item_vault,
+                    _logical_parent=item.get("_LogicalPath", ""),
+                    _registry=registry,
+                    _root_ids=root_ids,
+                )
+            except (RuntimeError, _vault_mod.VaultError) as e:
+                _err(e)
+                raise SystemExit(1)
+            incomplete_walk = incomplete_walk or sub_incomplete
+            all_tasks.extend((iid, iname, idest, None, sz, vv) for iid, iname, idest, sz, vv in sub)
         else:
             if item_vault is not None and name is not None and len(items) == 1:
                 try:
@@ -2306,8 +2392,26 @@ def download(
                     _err(e)
                     raise SystemExit(1)
             fname = name if len(items) == 1 else None
+            if skip_existing and not overwrite:
+                # Single-file --skip-existing (the recursive collector only
+                # covers -r): resolve the final logical path first.
+                final = dest_path if not dest_path.is_dir() else dest_path / (fname or item["Name"])
+                if final.exists():
+                    (err_console if _want_json(output_format) else console).print(
+                        f"  [dim]skip[/dim] {final} (already exists)"
+                    )
+                    continue
             size = int(item.get("Size") or 0)
             all_tasks.append((item_id, item["Name"], dest_path, fname, size, item_vault))
+
+    if incomplete_walk:
+        errors = ["Restore incomplete: some folders could not be listed; retry or narrow the scope."]
+        if _want_json(output_format):
+            console.print(_json_output({"downloaded": 0, "failed": 0, "errors": errors}))
+        else:
+            for msg in errors:
+                err_console.print(f"  [red]✗[/red] {_esc(msg)}")
+        raise SystemExit(1)
 
     if not all_tasks:
         if _want_json(output_format):
@@ -2321,45 +2425,40 @@ def download(
 
     total_bytes = sum(sz for _, _, _, _, sz, _ in all_tasks)
 
-    # Staging dir for ciphertext temp files (shared by workers, cleaned up after).
-    staging = _vault_mod.vault_tempdir() if any(v is not None for *_, v in all_tasks) else None
-    try:
-        with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
-            overall = progress.add_task(
-                f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
-                total=total_bytes or len(all_tasks),
-            )
+    with _make_progress(progress_console=err_console if _want_json(output_format) else None) as progress:
+        overall = progress.add_task(
+            f"[bold]Total ({len(all_tasks)} file(s))[/bold]",
+            total=total_bytes or len(all_tasks),
+        )
 
-            def _advance_overall(delta: int) -> None:
-                progress.advance(overall, delta)
+        def _advance_overall(delta: int) -> None:
+            progress.advance(overall, delta)
 
-            def _do_download(args: tuple[str, str, Path, Optional[str], int, Optional["Vault"]]) -> None:
-                iid, iname, idest, fname, _sz, vvault = args
-                if vvault is not None:
-                    assert staging is not None
-                    _download_one_vault(
-                        client,
-                        vvault,
-                        iid,
-                        iname,
-                        idest,
-                        progress,
-                        Path(staging.name),
-                        name_override=fname,
-                        overall_advance=_advance_overall,
-                        overwrite=overwrite,
-                    )
-                else:
-                    _download_one(
-                        client,
-                        iid,
-                        iname,
-                        idest,
-                        progress,
-                        name_override=fname,
-                        overall_advance=_advance_overall,
-                        overwrite=overwrite,
-                    )
+        def _do_download(args: tuple[str, str, Path, Optional[str], int, Optional["Vault"]]) -> None:
+            iid, iname, idest, fname, _sz, vvault = args
+            if vvault is not None:
+                _download_one_vault(
+                    client,
+                    vvault,
+                    iid,
+                    iname,
+                    idest,
+                    progress,
+                    name_override=fname,
+                    overall_advance=_advance_overall,
+                    overwrite=overwrite,
+                )
+            else:
+                _download_one(
+                    client,
+                    iid,
+                    iname,
+                    idest,
+                    progress,
+                    name_override=fname,
+                    overall_advance=_advance_overall,
+                    overwrite=overwrite,
+                )
 
         with ThreadPoolExecutor(max_workers=num_workers) as executor:
             futures = {executor.submit(_do_download, task): task for task in all_tasks}
@@ -2371,9 +2470,6 @@ def download(
                     failed += 1
                     _iid, iname, _idest, _fname, _sz, _vv = futures[fut]
                     errors.append(f"{iname}: {exc}")
-    finally:
-        if staging is not None:
-            staging.cleanup()
 
     if errors:
         for msg in errors:

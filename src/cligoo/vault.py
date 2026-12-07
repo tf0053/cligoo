@@ -634,9 +634,13 @@ def present_name(item: dict) -> str:
     return item.get("Name", "?")
 
 
-def vault_tempdir() -> tempfile.TemporaryDirectory:
-    """Per-command staging dir for encrypted temp files (caller must clean up)."""
-    return tempfile.TemporaryDirectory(prefix="cligoo-vault-")
+def vault_tempdir(dir: Optional[str] = None) -> tempfile.TemporaryDirectory:
+    """Staging dir for encrypted temp files (caller must clean up).
+
+    Pass the destination directory as *dir* when the staged file must end up
+    on the same filesystem (atomic publish via rename).
+    """
+    return tempfile.TemporaryDirectory(prefix="cligoo-vault-", dir=dir)
 
 
 def check_same_vault(src_vault: Optional[Vault], dst_vault: Optional[Vault], *, op: str) -> None:

@@ -652,12 +652,14 @@ def test_collect_download_tasks_skip_existing_logical(tmp_path):
     local.mkdir()
     (local / "private" / "report.csv").parent.mkdir(parents=True, exist_ok=True)
     (local / "private" / "report.csv").write_text("already here")
-    tasks = _collect_download_tasks(
+    tasks, incomplete = _collect_download_tasks(
         mock, "3", "private", local, skip_existing=True, _vault=vault, _logical_parent="/Web/Backups/private"
     )
+    assert not incomplete
     names = [t[1] for t in tasks]
     assert "report.csv" not in names  # skipped by logical name
     assert "img.jpg" in names  # nested file still collected
+    assert all(t[4] is vault for t in tasks)  # every task carries its vault
 
 
 def test_cli_vault_keygen(tmp_path):
