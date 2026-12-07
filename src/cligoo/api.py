@@ -750,18 +750,34 @@ class DegooClient:
         if not overwrite:
             dest = self._unique_local_path(dest)
 
-        with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length", 0))
-            downloaded = 0
-            with open(dest, "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_callback:
-                        progress_callback(downloaded, total)
-
-        return dest
+        # Retry transient CDN failures (network drops, 5xx).  4xx responses
+        # fail immediately; each retry re-opens the file so no partial content
+        # from an earlier attempt survives.
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt > 0:
+                time.sleep(min(2 ** (attempt - 1), 10))
+            try:
+                with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
+                    if resp.status_code >= 500:
+                        last_exc = DegooAPIError(f"Download failed (HTTP {resp.status_code})")
+                        continue
+                    resp.raise_for_status()
+                    total = int(resp.headers.get("content-length", 0))
+                    downloaded = 0
+                    with open(dest, "wb") as f:
+                        for chunk in resp.iter_bytes(chunk_size=65536):
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            if progress_callback:
+                                progress_callback(downloaded, total)
+                return dest
+            except httpx.RequestError as exc:
+                last_exc = exc
+                continue
+            except httpx.HTTPStatusError as exc:
+                raise DegooAPIError(f"Download failed (HTTP {exc.response.status_code}): {exc}") from exc
+        raise DegooAPIError(f"Download failed after 3 attempts: {last_exc}") from last_exc
 
     # ═══════════════════════════════════════════════════════════════════════
     # Utilities

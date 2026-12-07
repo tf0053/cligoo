@@ -1611,14 +1611,17 @@ def _upload_one(
     progress: Any,
     overall_advance: Optional[Any] = None,
     display_name: Optional[str] = None,
-) -> None:
+) -> str:
     """Upload one local file, adding its row to the shared *progress* display.
 
     ``overall_advance(delta_bytes)`` is called on each progress tick so the
-    caller can keep a byte-accurate overall progress bar.
+    caller can keep a byte-accurate overall progress bar.  Returns the upload
+    result (file ID or ``"OK"``) so callers can verify the registration.
 
     Raises ``RuntimeError`` on failure (so the ThreadPoolExecutor caller can
-    catch it without the thread swallowing a ``SystemExit``).
+    catch it without the thread swallowing a ``SystemExit``).  Storage policy
+    rejections (HTTP 4xx) are failures, never skips: only a confirmed
+    ``DegooAlreadyExistsError`` dedup counts as skipped.
     """
     file_size = filepath.stat().st_size
     display = display_name or name or filepath.name
@@ -1634,13 +1637,16 @@ def _upload_one(
                 last[0] = uploaded
 
     try:
-        client.upload(filepath, parent_id, name=name, progress_callback=cb, upload_retries=get_upload_retries())
+        result = client.upload(
+            filepath, parent_id, name=name, progress_callback=cb, upload_retries=get_upload_retries()
+        )
         # Ensure per-file bar and overall both reach 100 %
         remaining = file_size - last[0]
         progress.update(task_id, completed=file_size)
         if overall_advance is not None and remaining > 0:
             overall_advance(remaining)
         progress.remove_task(task_id)
+        return result
     except DegooAlreadyExistsError:
         # File is already present in the target folder (dedup check in api.py).
         if overall_advance is not None:
@@ -1648,16 +1654,72 @@ def _upload_one(
         progress.remove_task(task_id)
         raise  # re-raise so caller counts it as skipped
     except DegooAPIError as e:
-        msg = str(e)
-        # HTTP 4xx from GCS (403 AccessDenied, 400 InvalidPolicyDocument, etc.)
-        # means the storage policy rejected this file type — skip rather than fail.
-        if any(s in msg for s in ("HTTP 4", "AccessDenied", "Policy Condition", "InvalidPolicy")):
-            if overall_advance is not None:
-                overall_advance(file_size - last[0])
-            progress.remove_task(task_id)
-            raise DegooAlreadyExistsError(msg) from e  # sentinel: count as skipped
         progress.remove_task(task_id)
         raise RuntimeError(str(e)) from e
+
+
+def _enforce_vault_size_cap(
+    client: "DegooClient",
+    vault: "Vault",
+    all_tasks: list[tuple[Path, str, Optional[str]]],
+) -> None:
+    """Fail fast when a ciphertext would exceed the account's FileSizeLimit.
+
+    The staged ciphertext is exactly 32 bytes larger than the plaintext; the
+    check runs before any temp file is written or any byte is uploaded.
+    """
+    from .vault import CONTENT_OVERHEAD
+
+    try:
+        limit = int(client.get_user_info().get("FileSizeLimit") or 0)
+    except Exception:  # noqa: BLE001
+        err_console.print("[yellow]⚠[/yellow] Could not read FileSizeLimit; skipping upload size check.")
+        return
+    if limit <= 0:
+        return
+    for fp, _, _ in all_tasks:
+        if fp.stat().st_size + CONTENT_OVERHEAD > limit:
+            _err(
+                f"Refusing to upload {fp.name}: encrypted size "
+                f"({fp.stat().st_size + CONTENT_OVERHEAD} bytes) exceeds the account "
+                f"FileSizeLimit ({limit} bytes)."
+            )
+            raise SystemExit(1)
+
+
+def _verify_stored_registration(
+    client: "DegooClient",
+    parent_id: str,
+    stored_name: str,
+    expected_size: int,
+    upload_result: object,
+) -> None:
+    """Confirm the ciphertext is registered readably with the exact byte size.
+
+    A bare ``"OK"`` (or missing ID) from the API is not evidence of a
+    recoverable object: re-resolve the entry and compare its size.  Anything
+    else is a hard failure, never a skip.
+    """
+    file_id: Optional[str] = None
+    if isinstance(upload_result, str) and upload_result and upload_result != "OK":
+        file_id = upload_result
+    item: Optional[dict] = None
+    if file_id is not None:
+        try:
+            item = client.get_item(file_id)
+        except DegooAPIError:
+            item = None
+    if item is None:
+        item = client.resolve_path_under(str(parent_id), stored_name)
+    if item is None:
+        raise RuntimeError(f"Upload of {stored_name} returned {upload_result!r} but no entry is readable")
+    actual = item.get("Size", item.get("DataSize"))
+    try:
+        actual_size = int(actual)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise RuntimeError(f"Upload of {stored_name} registered without a readable size") from None
+    if actual_size != expected_size:
+        raise RuntimeError(f"Upload of {stored_name} registered with size {actual_size}, expected {expected_size}")
 
 
 def _upload_one_vault(
@@ -1674,16 +1736,17 @@ def _upload_one_vault(
 
     The plaintext name is shown in progress; only encrypted bytes and the
     stored name go over the wire (checksum/size/MIME all describe the
-    ciphertext).  The staging file is always removed.
+    ciphertext).  The staging file is always removed.  The registered entry
+    is verified readable at the exact ciphertext size before success.
     """
     import secrets as _secrets
 
     from .vault import encrypt_file
 
     tmp = staging / f"up-{_secrets.token_hex(8)}.bin"
-    encrypt_file(vault, filepath, tmp)
     try:
-        _upload_one(
+        encrypt_file(vault, filepath, tmp)
+        result = _upload_one(
             client,
             tmp,
             parent_id,
@@ -1692,6 +1755,7 @@ def _upload_one_vault(
             overall_advance=overall_advance,
             display_name=filepath.name,
         )
+        _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, result)
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -1710,8 +1774,13 @@ def _collect_upload_tasks(
     _vault: Optional["Vault"] = None,
     _registry: Optional["VaultRegistry"] = None,
     _logical_parent: Optional[str] = None,
-) -> list[tuple[Path, str]]:
-    """Recursively create remote dirs and return ``[(local_file, remote_parent_id)]``.
+) -> tuple[list[tuple[Path, str]], list[str]]:
+    """Recursively create remote dirs and return ``(tasks, skipped)``.
+
+    ``tasks`` is ``[(local_file, remote_parent_id)]``; ``skipped`` holds
+    logical names already present remotely (vault only: re-uploads reuse
+    existing logical folders and skip existing logical files instead of
+    creating unresolvable duplicates).
 
     Degoo's setUploadFile3 with Size=0/Checksum="" creates a Category=6 ghost
     item immediately.  A proper Category=2 Folder only appears in the *grandparent*
@@ -1759,20 +1828,40 @@ def _collect_upload_tasks(
 
     remote_dir_name = _vault_mod.encrypt_name(_vault, local_dir.name) if _vault else local_dir.name
 
+    # Vault idempotency: a logical folder that already exists is reused, and a
+    # logical file that already exists is skipped by the caller — random stored
+    # names could otherwise never be resolved back to the same logical entry.
+    reuse_id: Optional[str] = None
+    if _vault is not None:
+        pre_existing = _vault_mod.find_all_by_logical(client, parent_id, _vault, local_dir.name)
+        pre_folders = [m for m in pre_existing if client.is_folder(m)]
+        if pre_folders:
+            reuse_id = str(pre_folders[0]["ID"])
+            (_log_console or console).print(f"  [dim]mkdir[/dim] {local_dir.name} [dim](already exists, reusing)[/dim]")
+        elif pre_existing:
+            raise _vault_mod.VaultError(
+                f"Refusing to upload {local_dir}: {local_dir.name!r} already exists remotely "
+                "as a file (logical name). Remove or rename it first."
+            )
+
     # If the folder already exists Degoo returns "Invalid input!" from mkdir.
     # In that case resolve the existing folder and reuse its ID.
     folder_existed = False
     mkdir_result: str = "OK"
-    try:
-        mkdir_result = client.mkdir(remote_dir_name, parent_id)
-        (_log_console or console).print(f"  [blue]mkdir[/blue] {local_dir.name}")
-    except DegooAPIError as e:
-        msg = str(e).lower()
-        if "invalid input" in msg or "already exist" in msg:
-            folder_existed = True
-            (_log_console or console).print(f"  [dim]mkdir[/dim] {local_dir.name} [dim](already exists)[/dim]")
-        else:
-            raise RuntimeError(f"mkdir {local_dir.name}: {e}") from e
+    if reuse_id is not None:
+        folder_existed = True
+        mkdir_result = reuse_id
+    else:
+        try:
+            mkdir_result = client.mkdir(remote_dir_name, parent_id)
+            (_log_console or console).print(f"  [blue]mkdir[/blue] {local_dir.name}")
+        except DegooAPIError as e:
+            msg = str(e).lower()
+            if "invalid input" in msg or "already exist" in msg:
+                folder_existed = True
+                (_log_console or console).print(f"  [dim]mkdir[/dim] {local_dir.name} [dim](already exists)[/dim]")
+            else:
+                raise RuntimeError(f"mkdir {local_dir.name}: {e}") from e
 
     # Resolve the newly created (or pre-existing) folder.
     #
@@ -1790,9 +1879,16 @@ def _collect_upload_tasks(
         actual_parent_id = parent_id
 
     new_folder = None
+    if reuse_id is not None:
+        # Logical folder reuse: resolve the pre-existing entry directly (the
+        # fresh stored name above was never created on the server).
+        try:
+            new_folder = client.get_item(reuse_id)
+        except Exception:  # noqa: BLE001
+            new_folder = None
     # Try direct ID lookup first (works even when parent is a ghost)
     _mkdir_str = str(mkdir_result) if mkdir_result is not None else ""
-    if not folder_existed and _mkdir_str.strip().isdigit():
+    if new_folder is None and not folder_existed and _mkdir_str.strip().isdigit():
         try:
             new_folder = client.get_item(_mkdir_str.strip())
         except Exception:  # noqa: BLE001
@@ -1825,32 +1921,37 @@ def _collect_upload_tasks(
         return new_id
 
     tasks: list[tuple[Path, str]] = []
+    skipped: list[str] = []
     for entry in sorted(_os.scandir(local_dir), key=lambda e: (e.is_dir(), e.name)):
         if exclude and any(fnmatch.fnmatch(entry.name, pat) for pat in exclude):
             (_log_console or console).print(f"  [dim]skip[/dim] {entry.name}")
             continue
         if entry.is_dir(follow_symlinks=False):
-            tasks.extend(
-                _collect_upload_tasks(
-                    client,
-                    Path(entry.path),
-                    new_id,
-                    exclude,
-                    _cat2_resolver=_child_resolver,
-                    _log_console=_log_console,
-                    _vault=_vault,
-                    _registry=_registry,
-                    _logical_parent=(logical_here if _registry is not None else None),
-                )
+            sub, sub_skipped = _collect_upload_tasks(
+                client,
+                Path(entry.path),
+                new_id,
+                exclude,
+                _cat2_resolver=_child_resolver,
+                _log_console=_log_console,
+                _vault=_vault,
+                _registry=_registry,
+                _logical_parent=(logical_here if _registry is not None else None),
             )
+            tasks.extend(sub)
+            skipped.extend(sub_skipped)
             # After the child mkdir triggered Cat=2 creation, refresh new_id
             # so any subsequent files in this folder use the real Cat=2 ID.
             refreshed = client.resolve_path_under(actual_parent_id, _folder_name)
             if refreshed is not None and client.is_folder(refreshed):
                 new_id = str(refreshed["ID"])
         elif entry.is_file(follow_symlinks=False):
+            if _vault is not None and _vault_mod.find_all_by_logical(client, new_id, _vault, entry.name):
+                (_log_console or console).print(f"  [dim]skip[/dim] {entry.name} (already exists remotely)")
+                skipped.append(entry.name)
+                continue
             tasks.append((Path(entry.path), new_id))
-    return tasks
+    return tasks, skipped
 
 
 @main.command()
@@ -1924,6 +2025,7 @@ def upload(
     # ── Collect all file tasks (dir creation happens here, sequentially) ──────
     all_tasks: list[tuple[Path, str, Optional[str]]] = []
     vault_names: dict[int, str] = {}  # id(task) -> stored remote name (vault only)
+    pre_skipped = 0
     for file_arg in files:
         p = Path(file_arg)
         if not p.exists():
@@ -1934,7 +2036,7 @@ def upload(
                 _err(f"{p} is a directory — use -r / --recursive to upload it")
                 raise SystemExit(1)
             try:
-                sub = _collect_upload_tasks(
+                sub, sub_skipped = _collect_upload_tasks(
                     client,
                     p,
                     parent_id,
@@ -1948,7 +2050,22 @@ def upload(
                 _err(str(e))
                 raise SystemExit(1)
             all_tasks.extend((fp, pid, None) for fp, pid in sub)
+            pre_skipped += len(sub_skipped)
         else:
+            if vault_dest is not None:
+                # Refuse logical duplicates outright: random stored names could
+                # never be told apart from the existing entry afterwards.
+                logical = name if len(files) == 1 else p.name
+                try:
+                    if _vault_mod.find_all_by_logical(client, parent_id, vault_dest, logical):
+                        _err(
+                            f"Refusing to upload {p}: {logical!r} already exists remotely "
+                            "(logical name). Remove or rename it first."
+                        )
+                        raise SystemExit(1)
+                except _vault_mod.VaultError as e:
+                    _err(e)
+                    raise SystemExit(1)
             all_tasks.append((p, parent_id, name if len(files) == 1 else None))
 
     if vault_dest is not None:
@@ -1967,8 +2084,12 @@ def upload(
             console.print("[yellow]⚠[/yellow]  No files to upload.")
         return
 
-    ok = failed = skipped = 0
+    ok = failed = 0
+    skipped = pre_skipped
     errors: list[str] = []
+
+    if vault_dest is not None:
+        _enforce_vault_size_cap(client, vault_dest, all_tasks)
 
     total_bytes = sum(fp.stat().st_size for fp, _, _ in all_tasks)
 

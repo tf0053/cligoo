@@ -533,16 +533,23 @@ def test_cli_upload_encrypts_name_and_content(tmp_path):
     reg = VaultRegistry([vault])
     captured: list[tuple[str, bytes, str]] = []
 
+    staged_sizes: dict[str, int] = {}
+
     def fake_upload(filepath, parent_id="0", *, name=None, progress_callback=None, **kw):
         data = Path(filepath).read_bytes()
         captured.append((name or Path(filepath).name, data, str(parent_id)))
+        staged_sizes["new-id-1"] = len(data)
         return "new-id-1"
+
+    def fake_get_item(item_id):
+        return {"ID": str(item_id), "Size": str(staged_sizes.get(str(item_id), -1)), "URL": "https://cdn.example/f"}
 
     tree = _FakeTree()
     tree.add("1", "0", "Web", category=2)
     tree.add("2", "1", "Backups", category=2)
     tree.add("3", "2", "private", category=2)
-    mock = _mock_from_tree(tree, upload=fake_upload)
+    mock = _mock_from_tree(tree, upload=fake_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    mock.get_item.side_effect = fake_get_item
     local = tmp_path / "report.csv"
     local.write_bytes("secret body\n".encode())
     with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(reg):
@@ -570,22 +577,24 @@ def test_cli_upload_recursive_uses_encrypted_dirs(tmp_path):
         mkdir_names.append(name)
         return "4242"
 
+    staged_sizes: dict[str, int] = {}
+
     def fake_upload(filepath, parent_id="0", *, name=None, **kw):
+        staged_sizes["new-id"] = Path(filepath).stat().st_size
         return "new-id"
+
+    def fake_get_item(item_id):
+        # get_item("4242") used for mkdir recovery — return a ghost folder entry.
+        if str(item_id) == "4242":
+            return {"ID": "4242", "Name": "ghost", "Category": 2, "ParentID": "3", "URL": ""}
+        return {"ID": str(item_id), "Size": str(staged_sizes.get(str(item_id), -1))}
 
     tree = _FakeTree()
     tree.add("1", "0", "Web", category=2)
     tree.add("2", "1", "Backups", category=2)
     tree.add("3", "2", "private", category=2)
-    mock = _mock_from_tree(tree, mkdir=fake_mkdir, upload=fake_upload)
-    # get_item("4242") used for mkdir recovery — return a ghost folder entry.
-    mock.get_item.side_effect = lambda i: {
-        "ID": str(i),
-        "Name": "ghost",
-        "Category": 2,
-        "ParentID": "3",
-        "URL": "",
-    }
+    mock = _mock_from_tree(tree, mkdir=fake_mkdir, upload=fake_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    mock.get_item.side_effect = fake_get_item
     local_dir = tmp_path / "data"
     (local_dir / "sub").mkdir(parents=True)
     (local_dir / "sub" / "a.txt").write_text("a")

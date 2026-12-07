@@ -236,27 +236,27 @@ def test_upload_exclude_pattern_skips_matching_files(tmp_path):
 # ── 9. Storage-rejected file (HTTP 4xx) → skipped, exit 0 ────────────────────
 
 
-def test_upload_storage_rejected_counted_as_skipped(tmp_path):
-    """.DS_Store-style rejections show as 'skipped' and exit 0."""
+def test_upload_storage_rejected_is_a_failure(tmp_path):
+    """Storage policy rejections fail the upload; only confirmed dedup skips."""
     f = tmp_path / ".DS_Store"
     f.write_bytes(b"\x00" * 10)
     mock = _mock_client()
     mock.upload.side_effect = DegooAPIError("Upload to storage failed (HTTP 400): AccessDenied")
     with _patch_client(mock), _cwd_patch(tmp_path):
         result = _runner().invoke(main, ["upload", str(f)])
-    assert result.exit_code == 0, result.output
-    assert "skipped" in result.output
+    assert result.exit_code == 1, result.output
+    assert "failed" in result.output.lower()
 
 
-def test_upload_storage_rejected_403_counted_as_skipped(tmp_path):
+def test_upload_storage_rejected_403_is_a_failure(tmp_path):
     f = tmp_path / "restricted.bin"
     f.write_bytes(b"\x01")
     mock = _mock_client()
     mock.upload.side_effect = DegooAPIError("Upload to storage failed (HTTP 403): PolicyConditionFailed")
     with _patch_client(mock), _cwd_patch(tmp_path):
         result = _runner().invoke(main, ["upload", str(f)])
-    assert result.exit_code == 0, result.output
-    assert "skipped" in result.output
+    assert result.exit_code == 1, result.output
+    assert "failed" in result.output.lower()
 
 
 # ── 10. Dedup: file already in folder → skipped ───────────────────────────────
