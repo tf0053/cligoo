@@ -44,6 +44,16 @@ CONFIG_DIR = Path.home() / ".config" / "cligoo"
 TOML_FILE = CONFIG_DIR / "config.toml"  # primary — read + write
 CONFIG_FILE = CONFIG_DIR / "config.json"  # legacy — read-only fallback
 
+
+class ConfigError(Exception):
+    """The configuration file exists but cannot be used (parse error or bad shape).
+
+    Raised only on the strict path (vault entries, config saves).  Treating
+    "unreadable config" as "no vaults configured" would silently downgrade
+    encrypted destinations to plaintext uploads, so vault handling refuses
+    to run instead.
+    """
+
 # ── flat key → (toml_section, toml_key) ──────────────────────────────────────
 _FLAT_TO_TOML: dict[str, tuple[str, str]] = {
     "login_method": ("session", "login_method"),
@@ -77,16 +87,24 @@ def _toml_lib():
             return None
 
 
-def _load_structured() -> dict[str, Any]:
+def _load_structured(*, strict: bool = False) -> dict[str, Any]:
     """Load configuration from disk as a nested dict.
 
     Tries TOML_FILE first; falls back to CONFIG_FILE (legacy flat JSON).
     Returns a nested dict with ``api``, ``session``, ``output`` sub-dicts,
     each guaranteed to exist even if empty.
+
+    When *strict* is True, an existing-but-unreadable TOML file (or a
+    missing TOML parser) raises :class:`ConfigError` instead of silently
+    falling back.  The non-strict legacy path is preserved for unrelated
+    readers; vault handling and config saves always use the strict path.
     """
     if TOML_FILE.exists():
         lib = _toml_lib()
-        if lib is not None:
+        if lib is None:
+            if strict:
+                raise ConfigError(f"Cannot parse {TOML_FILE}: no TOML parser available")
+        else:
             try:
                 data = lib.loads(TOML_FILE.read_text(encoding="utf-8"))
                 data.setdefault("api", {})
@@ -94,8 +112,11 @@ def _load_structured() -> dict[str, Any]:
                 data.setdefault("output", {})
                 data.setdefault("advanced", {})
                 return data
-            except Exception:
-                pass
+            except ConfigError:
+                raise
+            except Exception as e:
+                if strict:
+                    raise ConfigError(f"Cannot parse {TOML_FILE}: {e}") from e
 
     if CONFIG_FILE.exists():
         try:
@@ -103,8 +124,9 @@ def _load_structured() -> dict[str, Any]:
 
             flat = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
             return _flat_to_structured(flat)
-        except Exception:
-            pass
+        except Exception as e:
+            if strict:
+                raise ConfigError(f"Cannot parse {CONFIG_FILE}: {e}") from e
 
     return {"api": {}, "session": {}, "output": {}, "advanced": {}}
 
@@ -143,7 +165,8 @@ def save_config(updates: dict[str, Any]) -> None:
     except ImportError:
         raise RuntimeError("The 'tomli-w' package is required to save configuration.\n  pip install tomli-w")
 
-    current = _load_structured()
+    # Strict: never clobber an unreadable config file with defaults.
+    current = _load_structured(strict=True)
 
     for flat_key, value in updates.items():
         if flat_key not in _FLAT_TO_TOML:
@@ -273,14 +296,23 @@ def get_vault_entries() -> list[dict]:
 
     Each entry is a dict with ``remote`` and ``key_file`` keys.  Validation
     (nesting, key loading) happens in :mod:`cligoo.vault`.
+
+    Raises :class:`ConfigError` when the config file is unreadable or the
+    ``vault`` value has the wrong shape — a misconfigured vault must never
+    be mistaken for "no vaults configured".
     """
-    data = _load_structured()
-    entries = data.get("vault", [])
+    data = _load_structured(strict=True)
+    if "vault" not in data:
+        return []
+    entries = data["vault"]
     if isinstance(entries, dict):
         entries = [entries]
     if not isinstance(entries, list):
-        return []
-    return [e for e in entries if isinstance(e, dict)]
+        raise ConfigError(f"Invalid 'vault' section in {TOML_FILE}: expected a list of tables")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ConfigError(f"Invalid 'vault' entry in {TOML_FILE}: expected a table, got {entry!r}")
+    return entries
 
 
 def get_standalone_nav_enabled() -> bool:

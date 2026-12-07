@@ -7,6 +7,7 @@ import glob
 import os
 import shlex
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -16,6 +17,15 @@ from .constants import FOLDER_CATEGORIES
 # 5 seconds is long enough to make rapid Tab presses instant and short enough
 # that the cache never feels stale during normal use.
 _CACHE_TTL: float = 5.0
+
+
+def _cligoo_cmd(*parts: str) -> list[str]:
+    """Argv that re-invokes this same implementation in a subprocess.
+
+    Never resolves ``cligoo`` from PATH: a stale standalone install would
+    silently bypass vault handling (and any other local change).
+    """
+    return [sys.executable, "-m", "cligoo", *parts]
 
 
 class DegooShell(cmd.Cmd):
@@ -57,7 +67,17 @@ class DegooShell(cmd.Cmd):
         # Maps absolute_path → (timestamp, item_or_None).  Avoids one
         # resolve_path round-trip per path component on each Tab press.
         self._path_cache: dict[str, tuple[float, dict | None]] = {}
+        # Invalid vault configuration noticed during completion; surfaced once
+        # by precmd so Tab never silently completes plaintext names instead.
+        self._vault_error: str | None = None
         self._update_prompt()
+
+    def precmd(self, line: str) -> str:
+        """Surface a vault configuration error noticed during completion."""
+        if self._vault_error is not None:
+            print(f"  ✗ vault configuration error (completion degraded): {self._vault_error}")
+            self._vault_error = None
+        return line
 
     # ── Loop ──────────────────────────────────────────────────────────────────
 
@@ -158,21 +178,27 @@ class DegooShell(cmd.Cmd):
         return children
 
     def _shell_vaults(self):  # type: ignore[no-untyped-def]  # noqa: ANN201,ANN202
-        """Configured vaults, or None (config errors degrade completion silently)."""
-        try:
-            from .config import get_vault_entries
-            from .vault import VaultRegistry
-        except ImportError:
-            return None
-        try:
-            entries = get_vault_entries()
-        except Exception:  # noqa: BLE001
-            return None
+        """Configured vaults, or None (no vaults configured).
+
+        Invalid vault configuration raises: callers that resolve user input
+        must fail loudly, while completion degrades with a one-time notice
+        (see :meth:`precmd`).
+        """
+        from .config import get_vault_entries
+        from .vault import VaultRegistry
+
+        entries = get_vault_entries()
         if not entries:
             return None
+        return VaultRegistry.from_entries(entries)
+
+    def _vaults_for_completion(self):  # type: ignore[no-untyped-def]  # noqa: ANN201,ANN202
+        """Best-effort vaults for Tab completion; records config errors for :meth:`precmd`."""
         try:
-            return VaultRegistry.from_entries(entries)
-        except Exception:  # noqa: BLE001
+            return self._shell_vaults()
+        except Exception as exc:  # noqa: BLE001
+            if self._vault_error is None:
+                self._vault_error = str(exc)
             return None
 
     def _resolve_path_cached(self, path: str) -> dict | None:
@@ -187,7 +213,7 @@ class DegooShell(cmd.Cmd):
         if entry and now - entry[0] < _CACHE_TTL:
             return entry[1]
         try:
-            registry = self._shell_vaults()
+            registry = self._vaults_for_completion()
             if registry is not None and registry.find(path) is not None:
                 from . import vault as _vault_mod
 
@@ -243,16 +269,21 @@ class DegooShell(cmd.Cmd):
             # graceful degradation of tab completion rather than breaking the REPL
             return []
 
-        # Inside a vault, complete on logical (decrypted) names.
+        # Inside a vault, complete on logical (decrypted) names.  Foreign and
+        # corrupt entries are not offered: their raw names are not addressable
+        # through the logical namespace, so completing them would only produce
+        # arguments the CLI must reject.
         vault_here = None
-        registry = self._shell_vaults()
+        registry = self._vaults_for_completion()
         if registry is not None and registry.find(parent_path) is not None:
             from .vault import decorate_child
 
             match = registry.find(parent_path)
             vault_here = match[0] if match else None
         if vault_here is not None:
-            shown: list[tuple[dict, str]] = [decorate_child(registry, vault_here, c, parent_path) for c in children]
+            shown: list[tuple[dict, str]] = [
+                (c, s) for c, s in (decorate_child(registry, vault_here, c, parent_path) for c in children) if s == "ok"
+            ]
         else:
             shown = [(c, "ok") for c in children]
 
@@ -310,8 +341,10 @@ class DegooShell(cmd.Cmd):
                 results.append(self._resolve_degoo(raw))
                 continue
             # Inside a vault, match globs against logical (decrypted) names.
+            # Foreign/corrupt entries are excluded: they are not addressable
+            # through the logical namespace.
             vault_here = None
-            registry = self._shell_vaults()
+            registry = self._vaults_for_completion()
             if registry is not None:
                 match = registry.find(parent_path)
                 vault_here = match[0] if match else None
@@ -319,7 +352,9 @@ class DegooShell(cmd.Cmd):
             if vault_here is not None:
                 from .vault import decorate_child
 
-                display = [decorate_child(registry, vault_here, c, parent_path)[0] for c in children]
+                display = [
+                    c for c, s in (decorate_child(registry, vault_here, c, parent_path) for c in children) if s == "ok"
+                ]
             matches = [
                 parent_path.rstrip("/") + "/" + c["Name"]
                 for c in display
@@ -336,7 +371,7 @@ class DegooShell(cmd.Cmd):
         """If *args* contains ``--help`` or ``-h``, print ``degoo <cmd> --help`` and return True."""
         tokens = args.split()
         if "--help" in tokens or "-h" in tokens:
-            subprocess.run(["cligoo", degoo_cmd, "--help"])
+            subprocess.run(_cligoo_cmd(degoo_cmd, "--help"))
             return True
         return False
 
@@ -348,6 +383,17 @@ class DegooShell(cmd.Cmd):
             print(f"  ✗ {exc}")
             return None
 
+    def _rebase_degoo_dest(self, dest: str) -> str:
+        """Resolve a ``--dest`` value against the shell's Degoo CWD.
+
+        Absolute paths and numeric IDs pass through; anything else is
+        interpreted relative to the shell session (the spawned CLI would
+        otherwise use the persisted standalone CWD).
+        """
+        if dest.startswith("/") or dest.lstrip("-").isdigit():
+            return dest
+        return self._resolve_degoo(dest)
+
     def _run_degoo_cmd(self, cmd_parts: list[str], *, invalidate_cache: bool = False) -> bool:
         """Run a cligoo subprocess command.
 
@@ -358,8 +404,11 @@ class DegooShell(cmd.Cmd):
         result = subprocess.run(cmd_parts)
         if result.returncode:
             # Extract the subcommand name from cmd_parts for the error message
-            # cmd_parts is e.g. ["cligoo", "mkdir", ...]
-            subcmd = cmd_parts[1] if len(cmd_parts) > 1 else "command"
+            # (argv is [python, -m, cligoo, <subcmd>, ...]; tolerate other shapes).
+            if len(cmd_parts) >= 4 and cmd_parts[2] == "cligoo":
+                subcmd = cmd_parts[3]
+            else:
+                subcmd = next((p for p in cmd_parts if not p.startswith("-")), "command")
             print(f"  ✗ cligoo {subcmd} exited with code {result.returncode}")
             return False
         if invalidate_cache:
@@ -422,7 +471,7 @@ class DegooShell(cmd.Cmd):
             paths = [self._resolve_degoo(t) if not t.lstrip("-").isdigit() else t for t in path_tokens]
 
         for path in paths:
-            self._run_degoo_cmd(["cligoo", "ls"] + opts + [path])
+            self._run_degoo_cmd(_cligoo_cmd("ls") + opts + [path])
 
     def do_ll(self, args: str) -> None:
         """Long Degoo listing — alias for ``ls -l``.
@@ -492,7 +541,7 @@ class DegooShell(cmd.Cmd):
             paths = [self._resolve_degoo(t) if not t.lstrip("-").isdigit() else t for t in path_tokens]
 
         for path in paths:
-            self._run_degoo_cmd(["cligoo", "tree"] + opts + [path])
+            self._run_degoo_cmd(_cligoo_cmd("tree") + opts + [path])
 
     # ── File-management commands ───────────────────────────────────────────────
 
@@ -510,7 +559,7 @@ class DegooShell(cmd.Cmd):
             print("  Usage: info <path|id>")
             return
         resolved = self._resolve_degoo(arg) if not arg.lstrip("-").isdigit() else arg
-        self._run_degoo_cmd(["cligoo", "info", resolved])
+        self._run_degoo_cmd(_cligoo_cmd("info", resolved))
 
     def complete_info(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -524,7 +573,22 @@ class DegooShell(cmd.Cmd):
         if not args.strip():
             print("  Usage: search <term>")
             return
-        self._run_degoo_cmd(["cligoo", "search"] + shlex.split(args))
+        # Rebase a relative --vault-scan PATH to the shell's Degoo CWD so the
+        # scan covers the directory the user sees (not the persisted CLI CWD).
+        parts = shlex.split(args)
+        rebased: list[str] = []
+        expect_scan = False
+        for part in parts:
+            if expect_scan:
+                part = part if part.startswith("/") else self._resolve_degoo(part)
+                expect_scan = False
+            elif part == "--vault-scan":
+                expect_scan = True
+            elif part.startswith("--vault-scan="):
+                opt, val = part.split("=", 1)
+                part = opt if val.startswith("/") else f"{opt}={self._resolve_degoo(val)}"
+            rebased.append(part)
+        self._run_degoo_cmd(_cligoo_cmd("search") + rebased)
 
     def do_mkdir(self, args: str) -> None:
         """Create a Degoo folder.
@@ -540,7 +604,7 @@ class DegooShell(cmd.Cmd):
             print("  Usage: mkdir <path>")
             return
         resolved = self._resolve_degoo(arg)
-        self._run_degoo_cmd(["cligoo", "mkdir", resolved], invalidate_cache=True)
+        self._run_degoo_cmd(_cligoo_cmd("mkdir", resolved), invalidate_cache=True)
 
     def complete_mkdir(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -568,7 +632,7 @@ class DegooShell(cmd.Cmd):
         src = self._resolve_degoo(src_raw) if not src_raw.lstrip("-").isdigit() else src_raw
         dest_base = dest_raw.rstrip("/")
         dest = (self._resolve_degoo(dest_base) if not dest_base.lstrip("-").isdigit() else dest_base) + trailing
-        self._run_degoo_cmd(["cligoo", "mv", src, dest], invalidate_cache=True)
+        self._run_degoo_cmd(_cligoo_cmd("mv", src, dest), invalidate_cache=True)
 
     def complete_mv(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -591,7 +655,7 @@ class DegooShell(cmd.Cmd):
         src_raw, dest_raw = tokens
         src = self._resolve_degoo(src_raw) if not src_raw.lstrip("-").isdigit() else src_raw
         dest = self._resolve_degoo(dest_raw) if not dest_raw.lstrip("-").isdigit() else dest_raw
-        self._run_degoo_cmd(["cligoo", "cp", src, dest], invalidate_cache=True)
+        self._run_degoo_cmd(_cligoo_cmd("cp", src, dest), invalidate_cache=True)
 
     def complete_cp(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -612,7 +676,7 @@ class DegooShell(cmd.Cmd):
             return
         path_raw, new_name = tokens
         resolved = self._resolve_degoo(path_raw) if not path_raw.lstrip("-").isdigit() else path_raw
-        self._run_degoo_cmd(["cligoo", "rename", resolved, new_name], invalidate_cache=True)
+        self._run_degoo_cmd(_cligoo_cmd("rename", resolved, new_name), invalidate_cache=True)
 
     def complete_rename(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -639,7 +703,7 @@ class DegooShell(cmd.Cmd):
         if not resolved_paths:
             print("  ✗ No matching items found")
             return
-        self._run_degoo_cmd(["cligoo", "rm"] + flags + resolved_paths, invalidate_cache=True)
+        self._run_degoo_cmd(_cligoo_cmd("rm") + flags + resolved_paths, invalidate_cache=True)
 
     def complete_rm(self, text, line, begidx, endidx):  # noqa: ANN001,ANN201
         return self._complete_degoo_path(text)
@@ -653,7 +717,7 @@ class DegooShell(cmd.Cmd):
         Usage: trash [-n N]
         -n N   Show at most N items (default 50).
         """
-        self._run_degoo_cmd(["cligoo", "trash"] + shlex.split(args) if args.strip() else ["cligoo", "trash"])
+        self._run_degoo_cmd(_cligoo_cmd("trash") + shlex.split(args) if args.strip() else _cligoo_cmd("trash"))
 
     def do_empty_trash(self, args: str) -> None:
         """Permanently delete every item in the recycle bin.
@@ -662,7 +726,7 @@ class DegooShell(cmd.Cmd):
         Usage: empty-trash
         You will be asked to confirm TWICE before anything is deleted.
         """
-        self._run_degoo_cmd(["cligoo", "empty-trash"])
+        self._run_degoo_cmd(_cligoo_cmd("empty-trash"))
 
     # ── Transfer ──────────────────────────────────────────────────────────────
 
@@ -689,13 +753,17 @@ class DegooShell(cmd.Cmd):
             print("  Usage: upload [-r] [--workers N] [--exclude PAT] <local_path> ...")
             return
 
-        cmd: list[str] = ["cligoo", "upload"]
+        cmd: list[str] = _cligoo_cmd("upload")
         has_dest = False
         found_paths = False
         skip_next = False
+        dest_opt: str | None = None  # previous token was --dest/-t awaiting its value
 
         for tok in tokens:
             if skip_next:
+                if dest_opt is not None:
+                    tok = self._rebase_degoo_dest(tok)
+                    dest_opt = None
                 cmd.append(tok)
                 skip_next = False
                 continue
@@ -703,6 +771,11 @@ class DegooShell(cmd.Cmd):
                 opt_name = tok.split("=")[0]
                 if opt_name in {"--dest", "-t"}:
                     has_dest = True
+                    if "=" in tok:
+                        opt, val = tok.split("=", 1)
+                        cmd.append(f"{opt}={self._rebase_degoo_dest(val)}")
+                        continue
+                    dest_opt = opt_name
                 cmd.append(tok)
                 # If not --opt=val form, the next token is the value
                 if "=" not in tok and opt_name in self._UPLOAD_VALUE_OPTS:
@@ -783,7 +856,7 @@ class DegooShell(cmd.Cmd):
             return
 
         degoo_src = self._resolve_degoo(positional[0])
-        cmd = ["cligoo", "download"] + opts + [degoo_src]
+        cmd = _cligoo_cmd("download") + opts + [degoo_src]
 
         if has_dest:
             # User supplied --dest explicitly; honour any extra positional as-is

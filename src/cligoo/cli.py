@@ -2363,20 +2363,49 @@ def download(
 def _vault_registry() -> Optional["VaultRegistry"]:
     """Load the configured vaults, or ``None`` when no ``[[vault]]`` is set.
 
-    Invalid vault configuration is fatal: refusing to run is safer than
-    silently treating encrypted paths as plaintext.
+    Invalid or unreadable vault configuration is fatal: refusing to run is
+    safer than silently treating encrypted paths as plaintext.
     """
-    from .config import get_vault_entries
+    from .config import ConfigError, get_vault_entries
     from .vault import VaultError, VaultRegistry
 
-    entries = get_vault_entries()
+    try:
+        entries = get_vault_entries()
+    except (VaultError, ConfigError) as e:
+        _err(f"Invalid [[vault]] configuration: {e}")
+        raise SystemExit(1)
     if not entries:
         return None
     try:
-        return VaultRegistry.from_entries(entries)
-    except VaultError as e:
+        registry = VaultRegistry.from_entries(entries)
+    except (VaultError, ConfigError) as e:
         _err(f"Invalid [[vault]] configuration: {e}")
         raise SystemExit(1)
+    for vault in registry.vaults:
+        _warn_world_readable_key(vault)
+    return registry
+
+
+_WARNED_KEYS: set[str] = set()
+
+
+def _warn_world_readable_key(vault: "Vault") -> None:
+    """Warn once per process when the vault key file is readable beyond its owner."""
+    import os
+    import stat as _stat
+
+    if vault.source in _WARNED_KEYS:
+        return
+    _WARNED_KEYS.add(vault.source)
+    try:
+        mode = _stat.S_IMODE(os.stat(os.path.expandvars(os.path.expanduser(vault.source))).st_mode)
+    except OSError:
+        return
+    if mode & 0o077:
+        err_console.print(
+            f"[yellow]⚠[/yellow] Vault key file {vault.source} is readable beyond its owner "
+            f"(mode {mode:04o}); run: chmod 600 {vault.source}"
+        )
 
 
 def _vault_for_root(registry: Optional["VaultRegistry"], root: Optional[str]) -> Optional["Vault"]:
