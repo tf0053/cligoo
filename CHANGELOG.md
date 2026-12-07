@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Transparent per-folder encryption ("vaults")**: a configured Degoo remote
+  root (`[[vault]]` in `config.toml` + local 32-byte `key_file`) stores every
+  name and file content below it as AES-256-GCM (`cryptography` dependency),
+  while all commands keep using the original names. New `cligoo vault-keygen`
+  generates key files (mode 0600). Transparent: `upload`/`download` (single
+  and `-r`, verified-before-rename restores), `ls`/`tree`/`info`, path
+  resolution, `mkdir`, `cd`/completion, `rm`, same-vault `mv`/`cp`/`rename`.
+  Cross-boundary moves/copies are refused with a reason; `search` gains
+  `--vault-scan PATH` for logical-name scans plus an exclusion notice;
+  `feed`/`trash`/`shared` show decrypted names where possible. Foreign or
+  corrupt entries are shown untouched, never auto-migrated. JSON surfaces
+  logical `name` plus `stored_name`/`vault`. See `docs/VAULT_DESIGN.md`.
+- **33 vault tests** (`tests/test_vault.py`): name/content round-trips
+  (unicode, empty, binary, 3 MiB streamed), wrong-key/unknown-version/
+  traversal rejection, prefix-boundary matching, mocked upload/download
+  SHA-256 equality, logical skip-existing, boundary refusals.
+
 ## [0.1.1] — 2026-03-15
 
 ### Added

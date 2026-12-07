@@ -137,6 +137,8 @@ def _split_comps(abs_path: str) -> tuple[str, ...]:
 
 
 def _norm_remote(remote: str) -> str:
+    if not remote.startswith("/"):
+        raise VaultConfigError(f"Invalid vault remote {remote!r}: must be an absolute Degoo path")
     comps = _split_comps(remote)
     if not comps:
         raise VaultConfigError(f"Invalid vault remote {remote!r}: must be an absolute Degoo path")
@@ -186,7 +188,7 @@ class VaultRegistry:
         """
         comps = _split_comps(abs_logical_path)
         for vault in self.vaults:
-            if comps[: len(vault.comps)] == list(vault.comps):
+            if tuple(comps[: len(vault.comps)]) == vault.comps:
                 return vault, tuple(comps[len(vault.comps) :])
         return None
 
@@ -197,7 +199,9 @@ class VaultRegistry:
     @staticmethod
     def from_entries(entries: list[dict[str, Any]]) -> "VaultRegistry":
         """Build a registry from raw ``[[vault]]`` config entries."""
-        vaults: list[Vault] = []
+        # Validate remotes (shape, duplicates, nesting) before touching key
+        # files so configuration errors report as VaultConfigError.
+        norms: list[tuple[str, str]] = []
         seen: set[str] = set()
         for entry in entries:
             remote = entry.get("remote", "")
@@ -208,14 +212,17 @@ class VaultRegistry:
             if norm in seen:
                 raise VaultConfigError(f"Duplicate vault remote {norm!r}")
             seen.add(norm)
-            master = load_master_key(str(key_file), vault_remote=norm)
-            vaults.append(Vault(remote=norm, master=master, source=str(key_file)))
-        # Reject nested / overlapping vault roots (ambiguous ownership).
-        for i, a in enumerate(vaults):
-            for b in vaults[i + 1 :]:
-                shorter, longer = (a, b) if len(a.comps) <= len(b.comps) else (b, a)
-                if list(longer.comps[: len(shorter.comps)]) == list(shorter.comps):
-                    raise VaultConfigError(f"Vault remotes must not nest or overlap: {a.remote!r} vs {b.remote!r}")
+            norms.append((norm, str(key_file)))
+        for i, (ra, _ka) in enumerate(norms):
+            for rb, _kb in norms[i + 1 :]:
+                ca, cb = _split_comps(ra), _split_comps(rb)
+                shorter, longer = (ca, cb) if len(ca) <= len(cb) else (cb, ca)
+                if tuple(longer[: len(shorter)]) == shorter:
+                    raise VaultConfigError(f"Vault remotes must not nest or overlap: {ra!r} vs {rb!r}")
+        vaults = [
+            Vault(remote=norm, master=load_master_key(key_file, vault_remote=norm), source=key_file)
+            for norm, key_file in norms
+        ]
         return VaultRegistry(vaults)
 
 
