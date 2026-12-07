@@ -1707,6 +1707,8 @@ def _collect_upload_tasks(
     _cat2_resolver: "Optional[Any]" = None,
     _log_console: "Any" = None,
     _vault: Optional["Vault"] = None,
+    _registry: Optional["VaultRegistry"] = None,
+    _logical_parent: Optional[str] = None,
 ) -> list[tuple[Path, str]]:
     """Recursively create remote dirs and return ``[(local_file, remote_parent_id)]``.
 
@@ -1726,12 +1728,33 @@ def _collect_upload_tasks(
     and run in parallel by the caller.
 
     When *_vault* is set, remote folders are created with encrypted names.
+    ``_logical_parent`` is the logical absolute path of the destination folder
+    (required with ``_registry``); every level re-classifies its own logical
+    path so a recursive upload starting outside a vault can never cross into
+    one unencrypted — that transition is refused before any write.
     """
 
     import fnmatch
     import os as _os
 
     from . import vault as _vault_mod
+
+    logical_here: Optional[str] = None
+    if _registry is not None:
+        if _logical_parent is None:
+            raise _vault_mod.VaultError("Internal error: vault upload without a logical destination path")
+        logical_here = _logical_parent.rstrip("/") + "/" + local_dir.name
+        match = _registry.find(logical_here)
+        if match is not None and _vault is None:
+            raise _vault_mod.VaultBoundaryError(
+                f"Refusing to upload {local_dir} to {logical_here}: it is inside vault "
+                f"{match[0].remote} but the upload destination is outside it. Target the "
+                "vault path directly (e.g. -t with the vault remote) instead."
+            )
+        if _vault is not None and (match is None or match[0].remote != _vault.remote):
+            raise _vault_mod.VaultBoundaryError(
+                f"Refusing to upload {local_dir}: vault destination changed mid-tree at {logical_here}."
+            )
 
     remote_dir_name = _vault_mod.encrypt_name(_vault, local_dir.name) if _vault else local_dir.name
 
@@ -1815,6 +1838,8 @@ def _collect_upload_tasks(
                     _cat2_resolver=_child_resolver,
                     _log_console=_log_console,
                     _vault=_vault,
+                    _registry=_registry,
+                    _logical_parent=(logical_here if _registry is not None else None),
                 )
             )
             # After the child mkdir triggered Cat=2 creation, refresh new_id
@@ -1877,10 +1902,15 @@ def upload(
     num_workers = _get_workers(workers)
 
     # Vault destination: resolve the stored parent and encrypt every file.
+    # The logical destination is tracked alongside so recursive descent can
+    # re-classify every level (an outside-vault start must never cross into
+    # a configured vault unencrypted).
     registry = _vault_registry()
     vault_dest: Optional["Vault"] = None
+    abs_dest_logical: Optional[str] = None
     if registry:
         abs_dest = effective_dest if effective_dest.startswith("/") else _to_absolute(effective_dest)
+        abs_dest_logical = abs_dest
         match = registry.find(abs_dest)
         if match is not None:
             vault_dest = match[0]
@@ -1910,6 +1940,8 @@ def upload(
                     exclude,
                     _log_console=err_console if _want_json(output_format) else None,
                     _vault=vault_dest,
+                    _registry=registry if abs_dest_logical is not None else None,
+                    _logical_parent=abs_dest_logical,
                 )
             except (RuntimeError, _vault_mod.VaultError) as e:
                 _err(str(e))
@@ -2418,6 +2450,47 @@ def _vault_for_root(registry: Optional["VaultRegistry"], root: Optional[str]) ->
     return None
 
 
+def _refuse_vault_structure_source(
+    client: "DegooClient",
+    registry: Optional["VaultRegistry"],
+    src_arg: str,
+    src_id: str,
+    src_item: dict,
+    *,
+    op: str,
+) -> None:
+    """Refuse mutation sources that are a vault root or an ancestor of one.
+
+    Moving, renaming or deleting such an object would detach configured vault
+    data from its remote (or destroy it) without ever decrypting it.
+    """
+    from . import vault as _vault_mod
+
+    if src_item.get("_IsVaultRoot"):
+        _err(
+            f"Refusing to {op} {src_arg}: it is the vault root "
+            f"({src_item.get('_VaultRoot')}); remove the [[vault]] section first "
+            "if you really mean to restructure it."
+        )
+        raise SystemExit(1)
+    if not registry:
+        return
+    try:
+        if src_arg.lstrip("-").isdigit():
+            owner = _vault_mod.is_ancestor_of_vault(client, registry, src_id)
+        else:
+            owner = registry.vault_below(_to_absolute(src_arg))
+    except _vault_mod.VaultError as e:
+        _err(e)
+        raise SystemExit(1)
+    if owner is not None:
+        _err(
+            f"Refusing to {op} {src_arg}: vault {owner.remote} lives below it — "
+            f"{op} would detach encrypted data from its configured remote."
+        )
+        raise SystemExit(1)
+
+
 def _decorate_any(registry: Optional["VaultRegistry"], item: dict) -> dict:
     """Best-effort vault decoration for context-free listings (search/feed/…).
 
@@ -2457,7 +2530,11 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
     Raises SystemExit(1) if not found.
 
     Inside a configured vault the returned item carries the *logical* name in
-    ``Name`` (plus ``_StoredName`` / ``_VaultRoot`` / ``_LogicalPath``).
+    ``Name`` (plus ``_StoredName`` / ``_VaultRoot`` / ``_LogicalPath``).  The
+    vault root itself is decorated with ``_IsVaultRoot`` so mutation commands
+    can protect it.  Genuinely ambiguous logical names (distinct stored items
+    decrypting to one name) are refused instead of resolving to an arbitrary
+    match.
     """
     from . import vault as _vault_mod
 
@@ -2475,8 +2552,21 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
                 raise SystemExit(1)
             if found is not None:
                 vault, logical_path = found
+                if logical_path == vault.remote:
+                    return str(item["ID"]), _vault_mod.decorate_root(item, vault)
                 leaf = logical_path.rsplit("/", 1)[-1]
-                return str(item["ID"]), _vault_mod.decorate_item(item, vault, leaf, logical_path)
+                decorated = _vault_mod.decorate_item(item, vault, leaf, logical_path)
+                _ensure_unambiguous(client, vault, decorated)
+                return str(item["ID"]), decorated
+            # Inside a vault but not decryptable: surface as foreign, never
+            # as plaintext, so mutations cannot take the plaintext branch.
+            try:
+                owner = _vault_mod.vault_contains_id(client, registry, path_or_id)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            if owner is not None:
+                return str(item["ID"]), _decorate_any(registry, item)
         return path_or_id, item
     # Relative paths → prefix with CWD so resolve_path always gets an absolute path
     abs_path = _to_absolute(path_or_id)
@@ -2493,14 +2583,43 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
                 _err(f"Not found: {path_or_id}")
                 raise SystemExit(1)
             if not rel:
-                return str(item["ID"]), item  # the vault root itself (plaintext)
+                return str(item["ID"]), _vault_mod.decorate_root(item, vault)
             logical_path = vault.remote + "".join("/" + c for c in rel)
-            return str(item["ID"]), _vault_mod.decorate_item(item, vault, rel[-1], logical_path)
+            decorated = _vault_mod.decorate_item(item, vault, rel[-1], logical_path)
+            _ensure_unambiguous(client, vault, decorated)
+            return str(item["ID"]), decorated
     item = client.resolve_path(abs_path)
     if item is None:
         _err(f"Not found: {path_or_id}")
         raise SystemExit(1)
     return str(item["ID"]), item
+
+
+def _ensure_unambiguous(client: "DegooClient", vault: "Vault", item: dict) -> None:
+    """Refuse when several distinct stored items share one logical name.
+
+    The Degoo folder/ghost pair (same stored name, two categories) is benign
+    and counted once.  Anything else would make path addressing arbitrary.
+    """
+    from . import vault as _vault_mod
+
+    if item.get("_IsVaultRoot"):
+        return
+    logical_path = item.get("_LogicalPath", "")
+    parent_id = str(item.get("ParentID", ""))
+    leaf = logical_path.rsplit("/", 1)[-1] if logical_path else item.get("Name", "")
+    try:
+        matches = _vault_mod.find_all_by_logical(client, parent_id, vault, leaf)
+    except _vault_mod.VaultError as e:
+        _err(e)
+        raise SystemExit(1)
+    if len(matches) > 1:
+        ids = ", ".join(str(m.get("ID")) for m in matches)
+        _err(
+            f"Ambiguous logical name {leaf!r}: {len(matches)} distinct stored items "
+            f"(IDs: {ids}) decrypt to it. Remove or rename all but one first."
+        )
+        raise SystemExit(1)
 
 
 def _resolve_id(client: "DegooClient", path_or_id: str) -> str:
@@ -2542,6 +2661,7 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
     try:
         src_id, src_item = _resolve_item(client, src)
         src_vault = _vault_for_root(registry, src_item.get("_VaultRoot"))
+        _refuse_vault_structure_source(client, registry, src, src_id, src_item, op="move")
 
         # Resolve dest: numeric IDs use get_item, paths use resolve_path
         if dest_is_id:
@@ -2552,15 +2672,22 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
             if registry:
                 try:
                     found = _vault_mod.logical_path_for_id(client, registry, dest_stripped)
+                    if found is None:
+                        dest_vault = _vault_mod.vault_contains_id(client, registry, dest_stripped)
+                        if dest_vault is not None:
+                            dest_item = _decorate_any(registry, dest_item)
+                    else:
+                        dest_vault = found[0]
+                        _vault, logical_path = found
+                        if logical_path == _vault.remote:
+                            dest_item = _vault_mod.decorate_root(dest_item, _vault)
+                        else:
+                            dest_item = _vault_mod.decorate_item(
+                                dest_item, _vault, logical_path.rsplit("/", 1)[-1], logical_path
+                            )
                 except _vault_mod.VaultError as e:
                     _err(e)
                     raise SystemExit(1)
-                dest_vault = found[0] if found else None
-                if found is not None:
-                    _vault, logical_path = found
-                    dest_item = _vault_mod.decorate_item(
-                        dest_item, _vault, logical_path.rsplit("/", 1)[-1], logical_path
-                    )
             else:
                 dest_vault = None
         else:
@@ -2636,10 +2763,36 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
         dest_parent_id = str(dest_parent["ID"])
         src_parent_id = str(src_item.get("ParentID", ""))
 
+        # Validate and encrypt the new name *before* the first write, and
+        # refuse a colliding logical name: a failed rename after a move would
+        # otherwise leave the item behind at an unreported location.
+        if dest_parent_vault is not None:
+            if "/" in new_name:
+                _err("Destination name must be a single name, not a path")
+                raise SystemExit(1)
+            try:
+                stored_new = _vault_mod.encrypt_name(dest_parent_vault, new_name)
+                if _vault_mod.find_all_by_logical(client, dest_parent_id, dest_parent_vault, new_name):
+                    _err(f"Destination already exists (logical name): {dest_stripped}")
+                    raise SystemExit(1)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+        else:
+            stored_new = new_name
+
+        moved = False
         if dest_parent_id != src_parent_id:
             client.move([src_id], dest_parent_id)
-        stored_new = _vault_mod.encrypt_name(dest_parent_vault, new_name) if dest_parent_vault else new_name
-        client.rename(src_id, stored_new)
+            moved = True
+        try:
+            client.rename(src_id, stored_new)
+        except DegooAPIError as e:
+            if moved:
+                _err(f"Moved {src} to {dest_parent_path} but rename to {new_name!r} failed: {e}")
+            else:
+                _err(e)
+            raise SystemExit(1)
         if _want_json(output_format):
             console.print(_json_output({"ok": True, "src": src, "dest": dest_stripped}))
         else:
@@ -2667,6 +2820,7 @@ def cp(src: str, dest_folder: str, output_format: Optional[str]):
     try:
         src_id, src_item = _resolve_item(client, src)
         dest_id, dest_item = _resolve_item(client, dest_folder)
+        _refuse_vault_structure_source(client, registry, src, src_id, src_item, op="copy")
         try:
             _vault_mod.check_same_vault(
                 _vault_for_root(registry, src_item.get("_VaultRoot")),
@@ -2699,6 +2853,7 @@ def rename(src: str, new_name: str, output_format: Optional[str]):
     registry = _vault_registry()
     try:
         src_id, src_item = _resolve_item(client, src)
+        _refuse_vault_structure_source(client, registry, src, src_id, src_item, op="rename")
         src_vault = _vault_for_root(registry, src_item.get("_VaultRoot"))
         stored_new = new_name
         if src_vault is not None:
@@ -2707,6 +2862,9 @@ def rename(src: str, new_name: str, output_format: Optional[str]):
                 raise SystemExit(1)
             try:
                 stored_new = _vault_mod.encrypt_name(src_vault, new_name)
+                if _vault_mod.find_all_by_logical(client, str(src_item.get("ParentID", "")), src_vault, new_name):
+                    _err(f"A file named {new_name!r} already exists here (logical name)")
+                    raise SystemExit(1)
             except _vault_mod.VaultError as e:
                 _err(e)
                 raise SystemExit(1)
@@ -2735,10 +2893,12 @@ def rm(items: tuple[str, ...], permanent: bool, recursive: bool, output_format: 
     server-side call; there is no partial deletion.
     """
     client = _client()
+    registry = _vault_registry()
     ids: list[str] = []
     try:
         for p in items:
             iid, meta = _resolve_item(client, p)
+            _refuse_vault_structure_source(client, registry, p, iid, meta, op="delete")
             cat = meta.get("Category", 0)
             if cat in FOLDER_CATEGORIES and not recursive:
                 _err(f"{p}: is a directory — use -r to delete directories")

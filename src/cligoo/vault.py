@@ -196,6 +196,18 @@ class VaultRegistry:
         match = self.find(abs_logical_path)
         return match is not None and match[1] == ()
 
+    def vault_below(self, abs_logical_path: str) -> Optional[Vault]:
+        """Return a vault whose remote is strictly below *abs_logical_path* (else None).
+
+        Mutating such a path (move/rename/delete of an ancestor) would detach
+        the vault from its configured location and must be refused.
+        """
+        comps = _split_comps(abs_logical_path)
+        for vault in self.vaults:
+            if len(vault.comps) > len(comps) and tuple(vault.comps[: len(comps)]) == tuple(comps):
+                return vault
+        return None
+
     @staticmethod
     def from_entries(entries: list[dict[str, Any]]) -> "VaultRegistry":
         """Build a registry from raw ``[[vault]]`` config entries."""
@@ -409,6 +421,27 @@ def find_child_by_logical(client: Any, parent_id: str, vault: Vault, logical_nam
     return best
 
 
+def find_all_by_logical(client: Any, parent_id: str, vault: Vault, logical_name: str) -> list[dict]:
+    """Return every direct child decrypting to *logical_name* (distinct stored names).
+
+    Entries sharing one stored name (e.g. a Degoo folder/ghost pair) count
+    once.  More than one result means genuinely ambiguous duplicates that
+    mutation commands must refuse to choose between.
+    """
+    matches: list[dict] = []
+    seen_stored: set[str] = set()
+    for item in client.list_dir(str(parent_id), limit=None):
+        try:
+            logical = decrypt_name(vault, item.get("Name", ""))
+        except VaultAuthError:
+            continue
+        if logical != logical_name or item.get("Name", "") in seen_stored:
+            continue
+        seen_stored.add(item.get("Name", ""))
+        matches.append(item)
+    return matches
+
+
 def resolve_logical(
     client: Any, registry: VaultRegistry, abs_path: str, _root_cache: Optional[dict] = None
 ) -> Optional[dict]:
@@ -441,18 +474,83 @@ def resolve_parent_id_logical(
     return str(item["ID"])
 
 
-def logical_path_for_id(
-    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
-) -> Optional[tuple[Vault, str]]:
-    """Map a numeric Degoo ID to ``(vault, logical_abs_path)``; ``None`` outside vaults."""
-    if not registry:
-        return None
+def vault_root_ids(client: Any, registry: VaultRegistry, _cache: Optional[dict[str, str]] = None) -> dict[str, Vault]:
+    """Map each resolvable vault-root ID to its vault (unresolvable roots skipped)."""
     root_ids: dict[str, Vault] = {}
     for vault in registry.vaults:
         try:
-            root_ids[vault_root_id(client, vault, _root_cache)] = vault
+            root_ids[vault_root_id(client, vault, _cache)] = vault
         except VaultError:
             continue
+    return root_ids
+
+
+def vault_contains_id(
+    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
+) -> Optional[Vault]:
+    """Return the vault owning *item_id* by pure ID ancestry (no name decryption).
+
+    Unlike :func:`logical_path_for_id` this also matches items whose names do
+    not decrypt (foreign/plaintext entries below a vault root), so callers can
+    tell "inside a vault but undecryptable" apart from "outside every vault".
+    """
+    if not registry:
+        return None
+    root_ids = vault_root_ids(client, registry, _root_cache)
+    if not root_ids:
+        return None
+    seen: set[str] = set()
+    current: Optional[dict] = client.get_item(str(item_id))
+    while current is not None and str(current.get("ID")) not in root_ids:
+        if str(current.get("ID")) in seen:
+            return None
+        seen.add(str(current.get("ID")))
+        parent_id = str(current.get("ParentID") or "")
+        if not parent_id or parent_id == "0":
+            return None
+        current = client.get_item(parent_id)
+    if current is None:
+        return None
+    return root_ids.get(str(current.get("ID")))
+
+
+def is_ancestor_of_vault(
+    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
+) -> Optional[Vault]:
+    """Return the vault for which *item_id* is a proper ancestor of its root (else None)."""
+    if not registry:
+        return None
+    root_ids = vault_root_ids(client, registry, _root_cache)
+    target = str(item_id)
+    if target in root_ids or target == "0":
+        return None
+    for root_id, vault in root_ids.items():
+        seen: set[str] = set()
+        current: Optional[dict] = client.get_item(root_id)
+        while current is not None and str(current.get("ID")) not in seen:
+            seen.add(str(current.get("ID")))
+            parent_id = str(current.get("ParentID") or "")
+            if parent_id == target:
+                return vault
+            if not parent_id or parent_id == "0":
+                break
+            current = client.get_item(parent_id)
+    return None
+
+
+def logical_path_for_id(
+    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
+) -> Optional[tuple[Vault, str]]:
+    """Map a numeric Degoo ID to ``(vault, logical_abs_path)``; ``None`` outside vaults.
+
+    Also returns ``None`` for foreign/plaintext entries below a vault root —
+    those are inside a vault but not addressable logically (use
+    :func:`vault_contains_id` to detect that case instead of treating them
+    as plaintext).
+    """
+    if not registry:
+        return None
+    root_ids = vault_root_ids(client, registry, _root_cache)
     chain: list[dict] = []
     current = client.get_item(str(item_id))
     while current is not None and str(current.get("ID")) != "0" and str(current.get("ID")) not in root_ids:
@@ -484,6 +582,19 @@ def decorate_item(item: dict, vault: Vault, logical_name: str, logical_path: str
     copy["_VaultRoot"] = vault.remote
     copy["Name"] = logical_name
     copy["_LogicalPath"] = logical_path
+    return copy
+
+
+def decorate_root(item: dict, vault: Vault) -> dict:
+    """Decorate a vault root: plaintext entry point, but vault-owned.
+
+    The root itself is never renamed/removed/moved by vault commands, and
+    anything addressed *inside* it inherits ``_VaultRoot`` from here.
+    """
+    copy = dict(item)
+    copy["_VaultRoot"] = vault.remote
+    copy["_IsVaultRoot"] = True
+    copy["_LogicalPath"] = vault.remote
     return copy
 
 
