@@ -54,6 +54,7 @@ class ConfigError(Exception):
     to run instead.
     """
 
+
 # ── flat key → (toml_section, toml_key) ──────────────────────────────────────
 _FLAT_TO_TOML: dict[str, tuple[str, str]] = {
     "login_method": ("session", "login_method"),
@@ -98,15 +99,27 @@ def _load_structured(*, strict: bool = False) -> dict[str, Any]:
     missing TOML parser) raises :class:`ConfigError` instead of silently
     falling back.  The non-strict legacy path is preserved for unrelated
     readers; vault handling and config saves always use the strict path.
+
+    Strict reads never use ``Path.exists()`` as an absence test: on some
+    platforms it returns False for permission errors or dangling symlinks,
+    which would again disguise an unreadable config as "not configured".
     """
-    if TOML_FILE.exists():
+    try:
+        raw_toml = TOML_FILE.read_bytes()
+    except FileNotFoundError:
+        raw_toml = None
+    except OSError as e:
+        if strict:
+            raise ConfigError(f"Cannot read {TOML_FILE}: {e}") from e
+        raw_toml = None
+    if raw_toml is not None:
         lib = _toml_lib()
         if lib is None:
             if strict:
                 raise ConfigError(f"Cannot parse {TOML_FILE}: no TOML parser available")
         else:
             try:
-                data = lib.loads(TOML_FILE.read_text(encoding="utf-8"))
+                data = lib.loads(raw_toml.decode("utf-8"))
                 data.setdefault("api", {})
                 data.setdefault("session", {})
                 data.setdefault("output", {})
@@ -118,11 +131,19 @@ def _load_structured(*, strict: bool = False) -> dict[str, Any]:
                 if strict:
                     raise ConfigError(f"Cannot parse {TOML_FILE}: {e}") from e
 
-    if CONFIG_FILE.exists():
+    try:
+        raw_json = CONFIG_FILE.read_bytes()
+    except FileNotFoundError:
+        raw_json = None
+    except OSError as e:
+        if strict:
+            raise ConfigError(f"Cannot read {CONFIG_FILE}: {e}") from e
+        raw_json = None
+    if raw_json is not None:
         try:
             import json
 
-            flat = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            flat = json.loads(raw_json.decode("utf-8"))
             return _flat_to_structured(flat)
         except Exception as e:
             if strict:

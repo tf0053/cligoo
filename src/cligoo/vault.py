@@ -72,6 +72,14 @@ class VaultNameError(VaultError):
     """A logical name is invalid or a decrypted name fails validation."""
 
 
+class VaultAmbiguityError(VaultError):
+    """Several distinct stored items decrypt to one logical name.
+
+    Fail closed: no path operation may pick one silently.  Remove or rename
+    all but one (addressing them by numeric ID, which stays unambiguous).
+    """
+
+
 # ── Keys ──────────────────────────────────────────────────────────────────────
 def _subkey(master: bytes, label: str) -> bytes:
     """Derive a domain-separated 32-byte sub-key from the master key."""
@@ -82,7 +90,9 @@ def load_master_key(key_file: str, *, vault_remote: str = "") -> bytes:
     """Load a 32-byte master key from *key_file*.
 
     Accepts raw 32 bytes, base64(-url) or hex text (surrounding whitespace
-    is ignored).  A ``~`` prefix and environment variables are expanded.
+    is ignored).  A file holding exactly 32 bytes is always read as the raw
+    key, even when those bytes happen to be printable.  A ``~`` prefix and
+    environment variables are expanded.
     """
     where = f" (vault {vault_remote!r})" if vault_remote else ""
     path = Path(os.path.expandvars(os.path.expanduser(key_file)))
@@ -90,31 +100,20 @@ def load_master_key(key_file: str, *, vault_remote: str = "") -> bytes:
         raw = path.read_bytes()
     except OSError as exc:
         raise VaultKeyError(f"Cannot read key file {path}{where}: {exc}") from exc
+    if len(raw) == 32:
+        return raw
     text = raw.strip()
-    candidates: list[bytes] = []
-    if len(raw) == 32 and not _looks_like_text(raw):
-        candidates.append(raw)
     if text:
         for decoder in (_b64decode, _hexdecode):
             try:
-                candidates.append(decoder(text))
+                if len(decoded := decoder(text)) == 32:
+                    return decoded
             except Exception:  # noqa: BLE001
                 continue
-    for cand in candidates:
-        if len(cand) == 32:
-            return cand
     raise VaultKeyError(
         f"Invalid key in {path}{where}: expected 32 raw bytes or base64/hex text "
         f"decoding to 32 bytes (got {len(raw)} raw bytes)"
     )
-
-
-def _looks_like_text(raw: bytes) -> bool:
-    try:
-        raw.decode("ascii")
-    except UnicodeDecodeError:
-        return False
-    return all(32 <= b < 127 or b in (9, 10, 13) for b in raw)
 
 
 def _b64decode(text: bytes) -> bytes:
@@ -172,6 +171,10 @@ class VaultRegistry:
 
     def __init__(self, vaults: Optional[list[Vault]] = None) -> None:
         self.vaults: list[Vault] = sorted(vaults or [], key=lambda v: -len(v.comps))
+        #: Vault remotes whose root ID could not be resolved by the last
+        #: :func:`vault_root_ids` call.  Ancestry through these roots is
+        #: *unknown* (not "outside every vault") and must fail closed.
+        self.unresolved_roots: list[str] = []
 
     def __bool__(self) -> bool:
         return bool(self.vaults)
@@ -454,11 +457,24 @@ def resolve_logical(
         return client.resolve_path(vault.remote)
     current_id = vault_root_id(client, vault, _root_cache)
     current_item: Optional[dict] = None
+    walked = vault.remote
     for comp in rel:
-        current_item = find_child_by_logical(client, current_id, vault, comp)
-        if current_item is None:
+        # Every intermediate component must be unambiguous too: picking the
+        # first of several distinct stored names would resolve an arbitrary
+        # subtree.  The Degoo folder/ghost pair (one stored name) counts once.
+        matches = find_all_by_logical(client, current_id, vault, comp)
+        if len(matches) > 1:
+            ids = ", ".join(str(m.get("ID")) for m in matches)
+            raise VaultAmbiguityError(
+                f"Ambiguous logical name {comp!r} under {walked}: distinct stored items "
+                f"(IDs: {ids}) decrypt to it. Remove or rename all but one (by ID) first."
+            )
+        if not matches:
             return None
+        folders = [m for m in matches if client.is_folder(m)]
+        current_item = folders[0] if folders else matches[0]
         current_id = str(current_item["ID"])
+        walked += "/" + comp
     return current_item
 
 
@@ -475,14 +491,52 @@ def resolve_parent_id_logical(
 
 
 def vault_root_ids(client: Any, registry: VaultRegistry, _cache: Optional[dict[str, str]] = None) -> dict[str, Vault]:
-    """Map each resolvable vault-root ID to its vault (unresolvable roots skipped)."""
+    """Map each resolvable vault-root ID to its vault.
+
+    Roots that cannot be resolved are recorded on
+    ``registry.unresolved_roots`` instead of being silently dropped: ID
+    ancestry that terminates without hitting a known root is *unknown* when
+    that list is non-empty, and mutations must refuse it rather than treat
+    the item as plaintext.
+    """
     root_ids: dict[str, Vault] = {}
+    unresolved: list[str] = []
     for vault in registry.vaults:
         try:
             root_ids[vault_root_id(client, vault, _cache)] = vault
         except VaultError:
-            continue
+            unresolved.append(vault.remote)
+    registry.unresolved_roots = unresolved
     return root_ids
+
+
+def _walk_ancestry(
+    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
+) -> tuple[Optional[Vault], bool, list[dict]]:
+    """Walk the ``ParentID`` chain of *item_id* up to a known vault root.
+
+    Returns ``(owner, unknown, chain)`` where *owner* is the owning vault (or
+    ``None``), *unknown* is True when the walk ends without a known root while
+    some configured roots are unresolvable, and *chain* holds the visited
+    items from the target upward (excluding the root itself).
+    """
+    root_ids = vault_root_ids(client, registry, _root_cache)
+    chain: list[dict] = []
+    seen: set[str] = set()
+    current: Optional[dict] = client.get_item(str(item_id))
+    while current is not None and str(current.get("ID")) != "0" and str(current.get("ID")) not in root_ids:
+        if str(current.get("ID")) in seen:
+            break  # cycle — treat as terminated without a known root
+        seen.add(str(current.get("ID")))
+        chain.append(current)
+        parent_id = str(current.get("ParentID") or "")
+        if not parent_id or parent_id == "0":
+            current = None
+            break
+        current = client.get_item(parent_id)
+    if current is not None and str(current.get("ID")) in root_ids:
+        return root_ids[str(current.get("ID"))], False, chain
+    return None, bool(registry.unresolved_roots), chain
 
 
 def vault_contains_id(
@@ -493,25 +547,38 @@ def vault_contains_id(
     Unlike :func:`logical_path_for_id` this also matches items whose names do
     not decrypt (foreign/plaintext entries below a vault root), so callers can
     tell "inside a vault but undecryptable" apart from "outside every vault".
+    When ancestry is *unknown* (some roots unresolvable) this returns ``None``;
+    use :func:`classify_id` to distinguish the two cases.
     """
     if not registry:
         return None
-    root_ids = vault_root_ids(client, registry, _root_cache)
-    if not root_ids:
-        return None
-    seen: set[str] = set()
-    current: Optional[dict] = client.get_item(str(item_id))
-    while current is not None and str(current.get("ID")) not in root_ids:
-        if str(current.get("ID")) in seen:
-            return None
-        seen.add(str(current.get("ID")))
-        parent_id = str(current.get("ParentID") or "")
-        if not parent_id or parent_id == "0":
-            return None
-        current = client.get_item(parent_id)
-    if current is None:
-        return None
-    return root_ids.get(str(current.get("ID")))
+    owner, _unknown, _chain = _walk_ancestry(client, registry, item_id, _root_cache)
+    return owner
+
+
+def classify_id(
+    client: Any, registry: VaultRegistry, item_id: str, _root_cache: Optional[dict] = None
+) -> tuple[Optional[Vault], Optional[str], bool]:
+    """Classify a numeric ID as ``(owner, logical_path, unknown)``.
+
+    *owner* is the vault from pure ID ancestry (``None`` outside vaults);
+    *logical_path* is set only when every name on the path decrypts;
+    *unknown* is True when ancestry cannot be decided (unresolvable roots).
+    Foreign entries below a vault return ``(owner, None, False)`` — inside,
+    but not addressable logically.
+    """
+    if not registry:
+        return None, None, False
+    owner, unknown, chain = _walk_ancestry(client, registry, item_id, _root_cache)
+    if owner is None:
+        return None, None, unknown
+    rel: list[str] = []
+    for stored_item in reversed(chain):
+        logical = decrypt_name(owner, stored_item.get("Name", ""))
+        if logical is None:
+            return owner, None, False
+        rel.append(logical)
+    return owner, owner.remote + "".join("/" + c for c in rel), False
 
 
 def is_ancestor_of_vault(
@@ -548,27 +615,10 @@ def logical_path_for_id(
     :func:`vault_contains_id` to detect that case instead of treating them
     as plaintext).
     """
-    if not registry:
+    owner, logical, _unknown = classify_id(client, registry, item_id, _root_cache)
+    if owner is None or logical is None:
         return None
-    root_ids = vault_root_ids(client, registry, _root_cache)
-    chain: list[dict] = []
-    current = client.get_item(str(item_id))
-    while current is not None and str(current.get("ID")) != "0" and str(current.get("ID")) not in root_ids:
-        chain.append(current)
-        parent_id = str(current.get("ParentID") or "")
-        if not parent_id or parent_id == "0":
-            return None
-        current = client.get_item(parent_id)
-    if current is None or str(current.get("ID")) not in root_ids:
-        return None
-    vault = root_ids[str(current.get("ID"))]
-    rel: list[str] = []
-    for stored_item in reversed(chain):
-        logical = decrypt_name(vault, stored_item.get("Name", ""))
-        if logical is None:
-            return None  # foreign/plaintext item below a vault root — not addressable logically
-        rel.append(logical)
-    return vault, vault.remote + "".join("/" + c for c in rel)
+    return owner, logical
 
 
 def decorate_item(item: dict, vault: Vault, logical_name: str, logical_path: str) -> dict:

@@ -586,7 +586,10 @@ class DegooShell(cmd.Cmd):
                 expect_scan = True
             elif part.startswith("--vault-scan="):
                 opt, val = part.split("=", 1)
-                part = opt if val.startswith("/") else f"{opt}={self._resolve_degoo(val)}"
+                # Absolute paths pass through untouched; only relative values
+                # are rebased (never drop the value).
+                if not val.startswith("/"):
+                    part = f"{opt}={self._resolve_degoo(val)}"
             rebased.append(part)
         self._run_degoo_cmd(_cligoo_cmd("search") + rebased)
 

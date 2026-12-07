@@ -751,26 +751,42 @@ class DegooClient:
             dest = self._unique_local_path(dest)
 
         # Retry transient CDN failures (network drops, 5xx).  4xx responses
-        # fail immediately; each retry re-opens the file so no partial content
-        # from an earlier attempt survives.
+        # fail immediately.  Every attempt streams into a temp file on the
+        # destination filesystem and only a fully received body is published
+        # with an atomic rename — a failed run (all attempts exhausted) never
+        # leaves a partial file behind, and with overwrite=True the previous
+        # file is only replaced on success.
         last_exc: Exception | None = None
         for attempt in range(3):
             if attempt > 0:
                 time.sleep(min(2 ** (attempt - 1), 10))
             try:
-                with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
-                    if resp.status_code >= 500:
-                        last_exc = DegooAPIError(f"Download failed (HTTP {resp.status_code})")
-                        continue
-                    resp.raise_for_status()
-                    total = int(resp.headers.get("content-length", 0))
-                    downloaded = 0
-                    with open(dest, "wb") as f:
-                        for chunk in resp.iter_bytes(chunk_size=65536):
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if progress_callback:
-                                progress_callback(downloaded, total)
+                import os as _os
+                import tempfile as _tempfile
+
+                fd, tmp_name = _tempfile.mkstemp(dir=str(dest.parent), prefix=".cligoo-dl-", suffix=".part")
+                _os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
+                        if resp.status_code >= 500:
+                            last_exc = DegooAPIError(f"Download failed (HTTP {resp.status_code})")
+                            continue
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("content-length", 0))
+                        downloaded = 0
+                        with open(tmp_path, "wb") as f:
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_callback:
+                                    progress_callback(downloaded, total)
+                    tmp_path.replace(dest)
+                finally:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return dest
             except httpx.RequestError as exc:
                 last_exc = exc

@@ -1571,6 +1571,12 @@ def mkdir(path: str, output_format: Optional[str]):
             try:
                 _vault_mod.encrypt_name(vault_here, rel[-1])  # validate the logical name first
                 parent_id = _vault_mod.resolve_parent_id_logical(client, registry, abs_parent)
+                if _vault_mod.find_all_by_logical(client, parent_id, vault_here, rel[-1]):
+                    _err(
+                        f"Refusing to mkdir {abs_path}: {rel[-1]!r} already exists "
+                        "(logical name). Remove or rename it first."
+                    )
+                    raise SystemExit(1)
             except _vault_mod.VaultError as e:
                 _err(e)
                 raise SystemExit(1)
@@ -1605,24 +1611,32 @@ def mkdir(path: str, output_format: Optional[str]):
 # ── Transfer helpers ──────────────────────────────────────────────────────────
 
 
-def _resolve_parent_id(client: "DegooClient", parent_path: Optional[str]) -> str:
-    """Return the Degoo folder ID for *parent_path* (or the saved cwd)."""
+def _resolve_parent_id(
+    client: "DegooClient", parent_path: Optional[str], registry: Optional["VaultRegistry"] = None
+) -> str:
+    """Return the Degoo folder ID for *parent_path* (or the saved cwd).
+
+    *registry* is the command's single config snapshot; when omitted it is
+    loaded fresh.  Classification and resolution always use the same absolute
+    path — a relative argument is never classified in one place and resolved
+    from the remote root in another.
+    """
     from . import vault as _vault_mod
 
     if parent_path is None:
         parent_path = _load_cwd()
     if parent_path == "/" or parent_path == "0":
         return "0"
-    registry = _vault_registry()
-    if registry:
-        abs_parent = parent_path if parent_path.startswith("/") else _to_absolute(parent_path)
-        if registry.find(abs_parent) is not None:
-            try:
-                return _vault_mod.resolve_parent_id_logical(client, registry, abs_parent)
-            except _vault_mod.VaultError as e:
-                _err(e)
-                raise SystemExit(1)
-    parent = client.resolve_path(parent_path)
+    if registry is None:
+        registry = _vault_registry()
+    abs_parent = parent_path if parent_path.startswith("/") else _to_absolute(parent_path)
+    if registry and registry.find(abs_parent) is not None:
+        try:
+            return _vault_mod.resolve_parent_id_logical(client, registry, abs_parent)
+        except _vault_mod.VaultError as e:
+            _err(e)
+            raise SystemExit(1)
+    parent = client.resolve_path(abs_parent)
     if parent is None:
         _err(f"Parent path not found: {parent_path}")
         raise SystemExit(1)
@@ -1802,33 +1816,56 @@ def _verify_stored_registration(
     stored_name: str,
     expected_size: int,
     upload_result: object,
+    *,
+    attempts: int = 5,
+    delay: float = 1.0,
 ) -> None:
-    """Confirm the ciphertext is registered readably with the exact byte size.
+    """Confirm the ciphertext is registered *retrievably*.
 
     A bare ``"OK"`` (or missing ID) from the API is not evidence of a
-    recoverable object: re-resolve the entry and compare its size.  Anything
-    else is a hard failure, never a skip.
+    recoverable object: re-resolve the entry and require the expected stored
+    name, parent, non-folder type, exact ciphertext size *and* a download URL
+    from the overlay — the raw downloader cannot fetch anything without one.
+    Registration can lag behind the metadata commit, so the check is retried
+    with bounded polling.  Anything else is a hard failure, never a skip.
     """
     file_id: Optional[str] = None
     if isinstance(upload_result, str) and upload_result and upload_result != "OK":
         file_id = upload_result
-    item: Optional[dict] = None
-    if file_id is not None:
-        try:
-            item = client.get_item(file_id)
-        except DegooAPIError:
-            item = None
-    if item is None:
-        item = client.resolve_path_under(str(parent_id), stored_name)
-    if item is None:
-        raise RuntimeError(f"Upload of {stored_name} returned {upload_result!r} but no entry is readable")
-    actual = item.get("Size", item.get("DataSize"))
-    try:
-        actual_size = int(actual)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        raise RuntimeError(f"Upload of {stored_name} registered without a readable size") from None
-    if actual_size != expected_size:
-        raise RuntimeError(f"Upload of {stored_name} registered with size {actual_size}, expected {expected_size}")
+    last_detail = f"returned {upload_result!r}"
+    for attempt in range(max(1, attempts)):
+        item: Optional[dict] = None
+        if file_id is not None:
+            try:
+                item = client.get_item(file_id)
+            except DegooAPIError as e:
+                last_detail = f"overlay lookup failed: {e}"
+                item = None
+        if item is None:
+            item = client.resolve_path_under(str(parent_id), stored_name)
+        if item is not None:
+            problems: list[str] = []
+            if str(item.get("Name", "")) != stored_name:
+                problems.append(f"name is {item.get('Name')!r}")
+            if str(item.get("ParentID", "")) != str(parent_id):
+                problems.append(f"parent is {item.get('ParentID')!r}")
+            if item.get("Category", 0) in FOLDER_CATEGORIES:
+                problems.append("entry is a folder, not the uploaded file")
+            try:
+                actual_size = int(item.get("Size", item.get("DataSize")))  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                problems.append("entry has no readable size")
+            else:
+                if actual_size != expected_size:
+                    problems.append(f"size is {actual_size}, expected {expected_size}")
+            if not item.get("URL"):
+                problems.append("entry has no download URL yet")
+            if not problems:
+                return
+            last_detail = "; ".join(problems)
+        if attempt < max(1, attempts) - 1:
+            time.sleep(delay)
+    raise RuntimeError(f"Upload of {stored_name} is not retrievable ({last_detail})")
 
 
 def _upload_one_vault(
@@ -1855,15 +1892,24 @@ def _upload_one_vault(
     tmp = staging / f"up-{_secrets.token_hex(8)}.bin"
     try:
         encrypt_file(vault, filepath, tmp)
-        result = _upload_one(
-            client,
-            tmp,
-            parent_id,
-            stored_name,
-            progress,
-            overall_advance=overall_advance,
-            display_name=filepath.name,
-        )
+        try:
+            result = _upload_one(
+                client,
+                tmp,
+                parent_id,
+                stored_name,
+                progress,
+                overall_advance=overall_advance,
+                display_name=filepath.name,
+            )
+        except DegooAlreadyExistsError:
+            # A confirmed duplicate still has to be the *same* retrievable
+            # object: verify the existing entry before counting the skip.
+            # There is no fresh upload result here, so the existing entry is
+            # resolved by stored name (a single immediate check — the object
+            # already existed before this run).
+            _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, None, attempts=1, delay=0)
+            raise
         _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, result)
     finally:
         try:
@@ -2113,14 +2159,15 @@ def upload(
 
     client = _client()
     effective_dest = dest if dest is not None else get_default_upload_dir()
-    parent_id = _resolve_parent_id(client, effective_dest)
     num_workers = _get_workers(workers)
 
-    # Vault destination: resolve the stored parent and encrypt every file.
-    # The logical destination is tracked alongside so recursive descent can
-    # re-classify every level (an outside-vault start must never cross into
-    # a configured vault unencrypted).
+    # Single snapshot: one registry, one resolved parent, one ownership
+    # decision for the whole command.  The vault decision is verified against
+    # the resolved parent's ID ancestry — never trusted from the lexical path
+    # alone — so a config change or a classification/resolution mismatch
+    # cannot silently switch a vault upload to the plaintext worker.
     registry = _vault_registry()
+    parent_id = _resolve_parent_id(client, effective_dest, registry)
     vault_dest: Optional["Vault"] = None
     abs_dest_logical: Optional[str] = None
     if registry:
@@ -2131,8 +2178,35 @@ def upload(
             vault_dest = match[0]
             try:
                 parent_id = _vault_mod.resolve_parent_id_logical(client, registry, abs_dest)
+                owner = _vault_mod.vault_contains_id(client, registry, parent_id)
             except _vault_mod.VaultError as e:
                 _err(e)
+                raise SystemExit(1)
+            except DegooAPIError as e:
+                _err(f"Cannot verify upload destination {abs_dest}: {e}")
+                raise SystemExit(1)
+            if owner is None or owner.remote != vault_dest.remote:
+                _err(
+                    f"Refusing to upload to {abs_dest}: the resolved destination "
+                    f"(ID {parent_id}) is not inside vault {vault_dest.remote}. "
+                    "The configuration or destination changed during resolution."
+                )
+                raise SystemExit(1)
+        elif parent_id not in ("0",):
+            try:
+                owner = _vault_mod.vault_contains_id(client, registry, parent_id)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
+            except DegooAPIError as e:
+                _err(f"Cannot verify upload destination {abs_dest}: {e}")
+                raise SystemExit(1)
+            if owner is not None:
+                _err(
+                    f"Refusing to upload to {abs_dest}: the resolved destination "
+                    f"(ID {parent_id}) is inside vault {owner.remote}. Target the "
+                    "vault path directly (e.g. -t with the vault remote) instead."
+                )
                 raise SystemExit(1)
 
     # Preflight: an outside-vault recursive upload must never grow an
@@ -2195,13 +2269,30 @@ def upload(
             for task in all_tasks:
                 _fp, _pid, fname = task
                 vault_names[id(task)] = _vault_mod.encrypt_name(vault_dest, fname or _fp.name)
+            # Reserve logical targets across the whole batch: two inputs (or a
+            # recursive pair) claiming one parent + logical name would otherwise
+            # be encrypted under distinct stored names no later lookup can tell
+            # apart.  The check runs before any worker starts.
+            seen_targets: dict[tuple[str, str], Path] = {}
+            for task in all_tasks:
+                _fp, _pid, fname = task
+                key = (str(_pid), fname or _fp.name)
+                if key in seen_targets:
+                    _err(
+                        f"Refusing to upload {task[0]}: {key[1]!r} is already targeted "
+                        f"by {seen_targets[key]} in this batch (logical name)."
+                    )
+                    raise SystemExit(1)
+                seen_targets[key] = _fp
         except _vault_mod.VaultError as e:
             _err(e)
             raise SystemExit(1)
 
     if not all_tasks:
         if _want_json(output_format):
-            console.print(_json_output({"uploaded": 0, "skipped": 0, "failed": 0, "errors": []}))
+            console.print(_json_output({"uploaded": 0, "skipped": pre_skipped, "failed": 0, "errors": []}))
+        elif pre_skipped:
+            console.print(f"[green]✓[/green]  {_transfer_summary(0, skipped=pre_skipped, action='uploaded')}")
         else:
             console.print("[yellow]⚠[/yellow]  No files to upload.")
         return
@@ -2333,28 +2424,34 @@ def _download_one(
 
 
 _RESTORE_RESERVE_LOCK = threading.Lock()
+_RESTORE_CLAIMED: set[Path] = set()
 
 
-def _reserve_restore_path(dest: Path, *, overwrite: bool) -> tuple[Path, bool]:
-    """Atomically claim a restore target; returns ``(final_path, reserved)``.
+def _reserve_restore_path(dest: Path, *, overwrite: bool) -> Path:
+    """Atomically claim a restore target without creating any file.
 
-    Without *overwrite*, the winning worker creates an empty placeholder so a
-    concurrent worker picks a numbered copy instead of overwriting it — the
-    placeholder is replaced atomically by the real content.  *reserved* tells
-    the caller whether it owns a placeholder that must be removed on failure.
+    The claim lives in a process-wide set under a lock, so concurrent workers
+    pick distinct numbered copies and an interrupted run leaves no empty
+    placeholder that a later ``--skip-existing`` could mistake for a real
+    restore.      Only the verified publish step creates the file (atomically).
     """
-    from .api import DegooClient as _DegooClient
-
     with _RESTORE_RESERVE_LOCK:
         if overwrite:
-            return dest, False
-        candidate = _DegooClient._unique_local_path(dest)
-        try:
-            candidate.touch(exist_ok=False)
-        except FileExistsError:  # pragma: no cover — lost a race inside the lock
-            candidate = _DegooClient._unique_local_path(dest)
-            candidate.touch(exist_ok=False)
-        return candidate, True
+            return dest
+        # Browser-style numbering, skipping both on-disk files and live claims.
+        n = 0
+        while True:
+            candidate = dest if n == 0 else dest.parent / f"{dest.stem} ({n}){dest.suffix}"
+            if candidate not in _RESTORE_CLAIMED and not candidate.exists():
+                _RESTORE_CLAIMED.add(candidate)
+                return candidate
+            n += 1
+
+
+def _release_restore_path(dest: Path) -> None:
+    """Release a claim made by :func:`_reserve_restore_path`."""
+    with _RESTORE_RESERVE_LOCK:
+        _RESTORE_CLAIMED.discard(dest)
 
 
 def _download_one_vault(
@@ -2389,8 +2486,12 @@ def _download_one_vault(
     anchor = (dest if dest.is_dir() else dest.parent).resolve()
     if not dest.parent.exists():
         raise RuntimeError(f"Destination directory does not exist: {dest.parent}")
-    dest, reserved = _reserve_restore_path(dest, overwrite=overwrite)
+    # Claim the target before any byte is written; no file is created until
+    # the verified publish step, so interruption leaves no placeholder that a
+    # later --skip-existing could mistake for a completed restore.
+    dest = _reserve_restore_path(dest, overwrite=overwrite)
     if dest.resolve().parent != anchor and anchor not in dest.resolve().parents:
+        _release_restore_path(dest)
         raise RuntimeError(f"Refusing to restore outside the destination tree: {dest}")
 
     display = name_override or logical_name
@@ -2406,14 +2507,6 @@ def _download_one_vault(
                 overall_advance(delta)
                 last[0] = downloaded
 
-    def _cleanup_placeholder() -> None:
-        if reserved:
-            try:
-                if dest.exists() and dest.stat().st_size == 0:
-                    dest.unlink()
-            except OSError:
-                pass
-
     try:
         with _vault_mod.vault_tempdir(dir=str(anchor)) as staging:
             stored_tmp = Path(staging) / f"dl-{_secrets.token_hex(8)}.bin"
@@ -2422,17 +2515,17 @@ def _download_one_vault(
             try:
                 _vault_mod.decrypt_file(vault, stored_tmp, plain_tmp)
             except _vault_mod.VaultError as e:
-                _cleanup_placeholder()
                 raise RuntimeError(str(e)) from e
             import os as _os
 
             _os.replace(plain_tmp, dest)
         progress.remove_task(task_id)
         return dest
-    except (DegooAPIError, FileNotFoundError, OSError) as e:
+    except (DegooAPIError, FileNotFoundError, OSError, RuntimeError) as e:
         progress.remove_task(task_id)
-        _cleanup_placeholder()
         raise RuntimeError(str(e)) from e
+    finally:
+        _release_restore_path(dest)
 
 
 def _collect_download_tasks(
@@ -2447,13 +2540,16 @@ def _collect_download_tasks(
     _registry: Optional["VaultRegistry"] = None,
     _root_ids: Optional[dict[str, "Vault"]] = None,
     _local_root: Optional[Path] = None,
-) -> tuple[list[tuple[str, str, Path, int, Optional["Vault"]]], bool]:
-    """Recursively collect tasks; returns ``(tasks, incomplete)``.
+) -> tuple[list[tuple[str, str, Path, int, Optional["Vault"]]], bool, list[str], list[str]]:
+    """Recursively collect tasks; returns ``(tasks, incomplete, corrupt, foreign)``.
 
     Each task is ``(item_id, item_name, local_dest_dir, size, vault|None)``
     where *vault* is the vault that file must be decrypted with (``None`` for
-    raw downloads).  *incomplete* is True when a listing failed partway, so the
-    caller can report a partial restore instead of silent success.
+    raw downloads).  *incomplete* is True when a listing failed partway;
+    *corrupt* holds logical paths of entries whose names fail authentication
+    (never published — the caller must fail the restore); *foreign* holds
+    logical paths of non-vault entries downloaded byte-identical under their
+    raw stored names.  Callers report all three instead of silent success.
 
     If *skip_existing* is True, files already present on disk are omitted.
     Pass *_log_console* = ``err_console`` to keep mkdir/skip logs off stdout in
@@ -2461,36 +2557,49 @@ def _collect_download_tasks(
 
     ``_root_ids`` maps known vault-root IDs to their vault so a walk that
     starts *above* a vault enters vault context at the root transition instead
-    of saving ciphertext under stored names.  Foreign/corrupt entries are
-    carried with ``vault=None`` and downloaded raw — never decrypted, never
-    renamed.  Local directories that escape the destination tree through a
-    symlink raise :class:`RuntimeError`.
+    of saving ciphertext under stored names.  Folder-vs-file for URL-less
+    non-folder listings is decided by overlay lookup (Degoo ghost folders
+    share Category 6 with real files); undecidable entries mark the walk
+    incomplete instead of guessing.  Local directories that escape the
+    destination tree through a symlink raise :class:`RuntimeError` — the
+    containment of the *planned* path is checked before ``mkdir``, and the
+    created directory is verified afterwards.
     """
     from .vault import decorate_child
 
-    local_folder = local_dest / folder_name
-    local_folder.mkdir(parents=True, exist_ok=True)
+    planned_folder = local_dest / folder_name
     root_real = _local_root or local_dest.resolve()
-    resolved_folder = local_folder.resolve()
-    if resolved_folder != root_real and root_real not in resolved_folder.parents:
-        raise RuntimeError(f"Refusing to restore outside the destination tree: {local_folder}")
+    planned_real = planned_folder.resolve()
+    if planned_real != root_real and root_real not in planned_real.parents:
+        raise RuntimeError(f"Refusing to restore outside the destination tree: {planned_folder}")
+    local_folder = planned_folder
+    local_folder.mkdir(parents=True, exist_ok=True)
+    if local_folder.is_symlink() or local_folder.resolve() != planned_real:
+        try:
+            local_folder.rmdir()
+        except OSError:
+            pass
+        raise RuntimeError(f"Refusing to restore through a symlink: {local_folder}")
     (_log_console or console).print(f"  [blue]mkdir[/blue] {local_folder}")
 
     tasks: list[tuple[str, str, Path, int, Optional["Vault"]]] = []
     incomplete = False
+    corrupt: list[str] = []
+    foreign: list[str] = []
     try:
         # limit=None fetches every page: a capped listing would silently drop files.
         children = client.list_dir(folder_id, limit=None)
     except DegooAPIError as e:
         _err(f"Could not list {folder_name}: {e}")
-        return tasks, True
+        return tasks, True, corrupt, foreign
 
     registry = _registry if _registry is not None else _vault_registry()
     for item in children:
         child_vault = _vault
+        child_status = "ok"
         if _vault is not None:
-            item, status = decorate_child(registry, _vault, item, _logical_parent)
-            child_vault = _vault if status == "ok" else None
+            item, child_status = decorate_child(registry, _vault, item, _logical_parent)
+            child_vault = _vault if child_status == "ok" else None
             logical_parent = item.get("_LogicalPath", _logical_parent)
         elif registry is not None and str(item.get("ID", "")) in (_root_ids or {}):
             # Transition into a vault root reached from above.
@@ -2504,10 +2613,20 @@ def _collect_download_tasks(
             child_vault = None
             logical_parent = ""
         logical_name = item["Name"]
-        if client.is_folder(item):
+        if child_status == "corrupt":
+            corrupt.append(logical_parent.rstrip("/") + "/" + logical_name)
+            continue
+        if child_status == "foreign":
+            foreign.append(logical_parent.rstrip("/") + "/" + logical_name)
+        is_folder, undecided = _classify_walk_child(client, item)
+        if undecided:
+            (_log_console or console).print(f"  [dim]skip[/dim] {logical_name} (kind undecidable)")
+            incomplete = True
+            continue
+        if is_folder:
             # A vault root reached from above keeps its plaintext entry name
             # locally; anything below it uses logical names.
-            sub, sub_incomplete = _collect_download_tasks(
+            sub, sub_incomplete, sub_corrupt, sub_foreign = _collect_download_tasks(
                 client,
                 str(item["ID"]),
                 logical_name,
@@ -2522,13 +2641,35 @@ def _collect_download_tasks(
             )
             tasks.extend(sub)
             incomplete = incomplete or sub_incomplete
+            corrupt.extend(sub_corrupt)
+            foreign.extend(sub_foreign)
         else:
             if skip_existing and (local_folder / logical_name).exists():
                 (_log_console or console).print(f"  [dim]skip[/dim] {logical_name} (already exists)")
                 continue
             size = int(item.get("Size") or 0)
             tasks.append((str(item["ID"]), logical_name, local_folder, size, child_vault))
-    return tasks, incomplete
+    return tasks, incomplete, corrupt, foreign
+
+
+def _classify_walk_child(client: "DegooClient", item: dict) -> tuple[bool, bool]:
+    """Decide folder-vs-file for one listed child; returns ``(is_folder, undecided)``.
+
+    Listing categories alone cannot tell a Degoo folder placeholder (Category 6,
+    no URL) from a real file whose listing URL is absent, so URL-less
+    non-folder entries are disambiguated with an overlay lookup.  When even the
+    overlay fails, the entry is *undecided*: the caller marks the walk
+    incomplete instead of guessing.
+    """
+    if client.is_folder(item):
+        return True, False
+    if item.get("URL"):
+        return False, False
+    try:
+        overlay = client.get_item(str(item.get("ID", "")))
+    except DegooAPIError:
+        return True, True
+    return (False, False) if overlay.get("URL") else (True, False)
 
 
 @main.command()
@@ -2590,6 +2731,8 @@ def download(
         raise SystemExit(1)
     all_tasks: list[tuple[str, str, Path, Optional[str], int, Optional["Vault"]]] = []
     incomplete_walk = False
+    corrupt_names: list[str] = []
+    foreign_names: list[str] = []
     for item_arg in items:
         item_id, item = _resolve_item(client, item_arg)
         item_vault = _vault_for_root(registry, item.get("_VaultRoot"))
@@ -2610,7 +2753,7 @@ def download(
                 _err(f"{item_arg} is a folder — use -r / --recursive to download it")
                 raise SystemExit(1)
             try:
-                sub, sub_incomplete = _collect_download_tasks(
+                sub, sub_incomplete, sub_corrupt, sub_foreign = _collect_download_tasks(
                     client,
                     item_id,
                     item["Name"],
@@ -2626,6 +2769,8 @@ def download(
                 _err(e)
                 raise SystemExit(1)
             incomplete_walk = incomplete_walk or sub_incomplete
+            corrupt_names.extend(sub_corrupt)
+            foreign_names.extend(sub_foreign)
             all_tasks.extend((iid, iname, idest, None, sz, vv) for iid, iname, idest, sz, vv in sub)
         else:
             if item_vault is not None and name is not None and len(items) == 1:
@@ -2647,8 +2792,14 @@ def download(
             size = int(item.get("Size") or 0)
             all_tasks.append((item_id, item["Name"], dest_path, fname, size, item_vault))
 
-    if incomplete_walk:
-        errors = ["Restore incomplete: some folders could not be listed; retry or narrow the scope."]
+    if incomplete_walk or corrupt_names:
+        errors = []
+        if incomplete_walk:
+            errors.append("Restore incomplete: some folders could not be listed; retry or narrow the scope.")
+        for bad in corrupt_names:
+            errors.append(
+                f"Refusing to publish {bad}: name authentication failed (wrong key or corrupt data) — not restored."
+            )
         if _want_json(output_format):
             console.print(_json_output({"downloaded": 0, "failed": 0, "errors": errors}))
         else:
@@ -2692,13 +2843,16 @@ def download(
                     overwrite=overwrite,
                 )
             else:
+                # Pass the collected name explicitly: the raw API would
+                # otherwise re-derive it from the overlay, bypassing the
+                # resolved and validated task name.
                 _download_one(
                     client,
                     iid,
                     iname,
                     idest,
                     progress,
-                    name_override=fname,
+                    name_override=fname or iname,
                     overall_advance=_advance_overall,
                     overwrite=overwrite,
                 )
@@ -2718,8 +2872,13 @@ def download(
         for msg in errors:
             err_console.print(f"  [red]✗[/red] {_esc(msg)}")
 
+    payload: dict = {"downloaded": ok, "failed": failed, "errors": errors}
+    if foreign_names:
+        # Explicit policy: foreign entries are restored byte-identical under
+        # their raw stored names, never decrypted or renamed.
+        payload["foreign_raw"] = sorted(set(foreign_names))
     if _want_json(output_format):
-        console.print(_json_output({"downloaded": ok, "failed": failed, "errors": errors}))
+        console.print(_json_output(payload))
         if failed:
             raise SystemExit(1)
         return
@@ -2728,6 +2887,10 @@ def download(
         console.print(f"[yellow]⚠[/yellow]  {_transfer_summary(ok, failed=failed, action='downloaded')}")
         raise SystemExit(1)
     console.print(f"[green]✓[/green] {_transfer_summary(ok, action='downloaded')}")
+    if foreign_names:
+        console.print(
+            f"[yellow]⚠[/yellow]  {len(set(foreign_names))} foreign item(s) restored raw (not decrypted, not renamed)."
+        )
 
 
 # ── Vault (transparent per-folder encryption) ─────────────────────────────────
@@ -2815,9 +2978,18 @@ def _refuse_vault_structure_source(
 
     Moving, renaming or deleting such an object would detach configured vault
     data from its remote (or destroy it) without ever decrypting it.
+    Unknown-ancestry items (some vault roots unresolvable) are refused too:
+    they must never be treated as plaintext.
     """
     from . import vault as _vault_mod
 
+    if src_item.get("_VaultUnknown"):
+        _err(
+            f"Refusing to {op} {src_arg}: vault ancestry cannot be decided "
+            f"(unresolvable roots: {', '.join(getattr(registry, 'unresolved_roots', []) or ['?'])}). "
+            "Resolve the configuration first; refusing is safer than treating it as plaintext."
+        )
+        raise SystemExit(1)
     if src_item.get("_IsVaultRoot"):
         _err(
             f"Refusing to {op} {src_arg}: it is the vault root "
@@ -2843,11 +3015,36 @@ def _refuse_vault_structure_source(
         raise SystemExit(1)
 
 
-def _decorate_any(registry: Optional["VaultRegistry"], item: dict) -> dict:
+def _require_usable_vault_folder(item: dict, arg: str, *, op: str) -> None:
+    """Refuse a vault destination whose own name does not decrypt.
+
+    A foreign/corrupt folder below a vault has known ownership but no logical
+    identity: placing items inside it would strand them under an
+    unaddressable stored name.  Unknown-ancestry items are refused as well.
+    """
+    status = item.get("_VaultStatus")
+    if item.get("_VaultUnknown"):
+        _err(f"Refusing to {op} into {arg}: vault ancestry cannot be decided. Resolve the configuration first.")
+        raise SystemExit(1)
+    if status in ("foreign", "corrupt"):
+        _err(
+            f"Refusing to {op} into {arg}: it is a {status} entry inside vault "
+            f"{item.get('_VaultRoot')} and has no usable logical name."
+        )
+        raise SystemExit(1)
+
+
+def _decorate_any(registry: Optional["VaultRegistry"], item: dict, _owner: Optional["Vault"] = None) -> dict:
     """Best-effort vault decoration for context-free listings (search/feed/…).
 
     Items whose names decrypt under a configured vault are shown with their
     logical name (marked); foreign names stay untouched.
+
+    When the caller already knows the owning vault by ID ancestry (*_owner*),
+    a non-decrypting name is marked ``foreign`` *with* that ownership instead
+    of being returned as plaintext.  Without ancestry context the ownership
+    is only a decryption guess (documented limitation of context-free
+    listings: a shared key can decrypt a name from another root using it).
     """
     if not registry:
         return item
@@ -2859,8 +3056,16 @@ def _decorate_any(registry: Optional["VaultRegistry"], item: dict) -> dict:
         copy = dict(item)
         copy["_StoredName"] = item.get("Name", "")
         copy["_VaultStatus"] = "corrupt"
+        if _owner is not None:
+            copy["_VaultRoot"] = _owner.remote
         return copy
     if found is None:
+        if _owner is not None:
+            copy = dict(item)
+            copy["_StoredName"] = item.get("Name", "")
+            copy["_VaultRoot"] = _owner.remote
+            copy["_VaultStatus"] = "foreign"
+            return copy
         return item
     vault, logical = found
     copy = dict(item)
@@ -2885,8 +3090,9 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
     ``Name`` (plus ``_StoredName`` / ``_VaultRoot`` / ``_LogicalPath``).  The
     vault root itself is decorated with ``_IsVaultRoot`` so mutation commands
     can protect it.  Genuinely ambiguous logical names (distinct stored items
-    decrypting to one name) are refused instead of resolving to an arbitrary
-    match.
+    decrypting to one name) are refused on the path branch instead of
+    resolving to an arbitrary match; explicit numeric IDs stay usable so a
+    reported duplicate can still be repaired by ID.
     """
     from . import vault as _vault_mod
 
@@ -2898,27 +3104,30 @@ def _resolve_item(client: "DegooClient", path_or_id: str) -> tuple[str, dict]:
             raise SystemExit(1)
         if registry:
             try:
-                found = _vault_mod.logical_path_for_id(client, registry, path_or_id)
+                owner, logical_path, unknown = _vault_mod.classify_id(client, registry, path_or_id)
             except _vault_mod.VaultError as e:
                 _err(e)
                 raise SystemExit(1)
-            if found is not None:
-                vault, logical_path = found
-                if logical_path == vault.remote:
-                    return str(item["ID"]), _vault_mod.decorate_root(item, vault)
-                leaf = logical_path.rsplit("/", 1)[-1]
-                decorated = _vault_mod.decorate_item(item, vault, leaf, logical_path)
-                _ensure_unambiguous(client, vault, decorated)
-                return str(item["ID"]), decorated
-            # Inside a vault but not decryptable: surface as foreign, never
-            # as plaintext, so mutations cannot take the plaintext branch.
-            try:
-                owner = _vault_mod.vault_contains_id(client, registry, path_or_id)
-            except _vault_mod.VaultError as e:
-                _err(e)
+            except DegooAPIError as e:
+                # Ancestry lookups that fail are undecidable, not plaintext.
+                _err(f"Cannot verify vault ancestry for {path_or_id}: {e}")
                 raise SystemExit(1)
+            if unknown:
+                # Ancestry cannot be decided (some roots unresolvable): never
+                # present as plaintext; mutations must refuse, reads proceed.
+                copy = dict(item)
+                copy["_VaultUnknown"] = True
+                copy["_VaultRoot"] = None
+                return str(item["ID"]), copy
             if owner is not None:
-                return str(item["ID"]), _decorate_any(registry, item)
+                if logical_path == owner.remote:
+                    return str(item["ID"]), _vault_mod.decorate_root(item, owner)
+                if logical_path is not None:
+                    leaf = logical_path.rsplit("/", 1)[-1]
+                    return str(item["ID"]), _vault_mod.decorate_item(item, owner, leaf, logical_path)
+                # Inside a vault but not decryptable: surface the ownership,
+                # never as plaintext, so mutations cannot take that branch.
+                return str(item["ID"]), _decorate_any(registry, item, _owner=owner)
         return path_or_id, item
     # Relative paths → prefix with CWD so resolve_path always gets an absolute path
     abs_path = _to_absolute(path_or_id)
@@ -3015,7 +3224,10 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
         src_vault = _vault_for_root(registry, src_item.get("_VaultRoot"))
         _refuse_vault_structure_source(client, registry, src, src_id, src_item, op="move")
 
-        # Resolve dest: numeric IDs use get_item, paths use resolve_path
+        # Resolve dest: numeric IDs use get_item, paths use resolve_path.
+        # Ownership comes from classify_id (pure ID ancestry) so it survives
+        # undecryptable names; unknown ancestry fails closed below.
+        dest_unknown = False
         if dest_is_id:
             dest_item = client.get_item(dest_stripped)
             if dest_item is None:
@@ -3023,23 +3235,27 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
                 raise SystemExit(1)
             if registry:
                 try:
-                    found = _vault_mod.logical_path_for_id(client, registry, dest_stripped)
-                    if found is None:
-                        dest_vault = _vault_mod.vault_contains_id(client, registry, dest_stripped)
-                        if dest_vault is not None:
-                            dest_item = _decorate_any(registry, dest_item)
-                    else:
-                        dest_vault = found[0]
-                        _vault, logical_path = found
-                        if logical_path == _vault.remote:
-                            dest_item = _vault_mod.decorate_root(dest_item, _vault)
-                        else:
-                            dest_item = _vault_mod.decorate_item(
-                                dest_item, _vault, logical_path.rsplit("/", 1)[-1], logical_path
-                            )
+                    owner, logical_path, unknown = _vault_mod.classify_id(client, registry, dest_stripped)
                 except _vault_mod.VaultError as e:
                     _err(e)
                     raise SystemExit(1)
+                if unknown:
+                    dest_unknown = True
+                    dest_item = dict(dest_item)
+                    dest_item["_VaultUnknown"] = True
+                    dest_vault = None
+                elif owner is not None:
+                    dest_vault = owner
+                    if logical_path == owner.remote:
+                        dest_item = _vault_mod.decorate_root(dest_item, owner)
+                    elif logical_path is not None:
+                        dest_item = _vault_mod.decorate_item(
+                            dest_item, owner, logical_path.rsplit("/", 1)[-1], logical_path
+                        )
+                    else:
+                        dest_item = _decorate_any(registry, dest_item, _owner=owner)
+                else:
+                    dest_vault = None
             else:
                 dest_vault = None
         else:
@@ -3059,14 +3275,30 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
         if dest_item is not None:
             # Destination already exists
             if force_inside:
+                if dest_unknown or dest_item.get("_VaultUnknown"):
+                    _err(f"Refusing to move into {dest_stripped}: vault ancestry cannot be decided.")
+                    raise SystemExit(1)
                 if not client.is_folder(dest_item):
                     _err(f"{dest_stripped} is not a folder")
                     raise SystemExit(1)
+                _require_usable_vault_folder(dest_item, dest_stripped, op="move")
                 try:
                     _vault_mod.check_same_vault(src_vault, dest_vault, op="move")
                 except _vault_mod.VaultBoundaryError as e:
                     _err(e)
                     raise SystemExit(1)
+                if dest_vault is not None:
+                    # Refuse a colliding incoming logical name inside a vault.
+                    try:
+                        if _vault_mod.find_all_by_logical(client, str(dest_item["ID"]), dest_vault, src_item["Name"]):
+                            _err(
+                                f"Destination already holds {src_item['Name']!r} (logical name) — "
+                                "remove or rename it first."
+                            )
+                            raise SystemExit(1)
+                    except _vault_mod.VaultError as e:
+                        _err(e)
+                        raise SystemExit(1)
                 client.move([src_id], str(dest_item["ID"]))
                 if _want_json(output_format):
                     console.print(_json_output({"ok": True, "src": src, "dest": dest_stripped}))
@@ -3104,6 +3336,15 @@ def mv(src: str, dest: str, output_format: Optional[str]) -> None:
             dest_parent = client.resolve_path(dest_parent_path)
         if dest_parent is None:
             _err(f"Parent not found: {dest_parent_path}")
+            raise SystemExit(1)
+        if dest_parent_vault is None and registry and registry.find(abs_dest) is not None:
+            # The final placement itself is a reserved vault path populated
+            # from outside (e.g. moving plaintext onto an absent vault root).
+            _err(
+                f"Refusing to move onto {abs_dest}: it is the vault root or inside "
+                f"vault {registry.find(abs_dest)[0].remote}. Target the vault path "
+                "from inside (or create its root with `mkdir`) instead."
+            )
             raise SystemExit(1)
 
         try:
@@ -3173,15 +3414,25 @@ def cp(src: str, dest_folder: str, output_format: Optional[str]):
         src_id, src_item = _resolve_item(client, src)
         dest_id, dest_item = _resolve_item(client, dest_folder)
         _refuse_vault_structure_source(client, registry, src, src_id, src_item, op="copy")
+        _require_usable_vault_folder(dest_item, dest_folder, op="copy")
+        dest_vault = _vault_for_root(registry, dest_item.get("_VaultRoot"))
         try:
             _vault_mod.check_same_vault(
                 _vault_for_root(registry, src_item.get("_VaultRoot")),
-                _vault_for_root(registry, dest_item.get("_VaultRoot")),
+                dest_vault,
                 op="copy",
             )
         except _vault_mod.VaultBoundaryError as e:
             _err(e)
             raise SystemExit(1)
+        if dest_vault is not None:
+            try:
+                if _vault_mod.find_all_by_logical(client, dest_id, dest_vault, src_item["Name"]):
+                    _err(f"Destination already holds {src_item['Name']!r} (logical name) — remove or rename it first.")
+                    raise SystemExit(1)
+            except _vault_mod.VaultError as e:
+                _err(e)
+                raise SystemExit(1)
         client.move([src_id], dest_id, copy=True)
         if _want_json(output_format):
             console.print(_json_output({"ok": True, "src": src, "dest": dest_folder}))
@@ -3295,7 +3546,8 @@ def trash(limit: int, output_format: Optional[str]):
 
     from .vault import present_name
 
-    items = [_decorate_any(_vault_registry(), it) for it in items]
+    _feed_registry = _vault_registry()
+    items = [_decorate_any(_feed_registry, it) for it in items]
     total_bytes = sum(int(it.get("Size") or 0) for it in items)
 
     if _want_json(output_format):
@@ -3429,7 +3681,8 @@ def shared(limit: int, long: bool, output_format: Optional[str]):
 
     from .vault import present_name
 
-    items = [_decorate_any(_vault_registry(), it) for it in items]
+    _feed_registry = _vault_registry()
+    items = [_decorate_any(_feed_registry, it) for it in items]
 
     if _want_json(output_format):
         result_items = []
@@ -3495,17 +3748,28 @@ def share(item_id: str, usernames: tuple[str, ...], allow_vault: bool, output_fo
 
     client = _client()
     registry = _vault_registry()
+    # Resolve paths to the numeric ID the API actually acts on: sending the
+    # raw path string would share/revoke the wrong (or no) object.
+    # Undecidable ancestry refuses (never treated as plaintext).
+    target_id = item_id
     if registry:
         try:
             if item_id.lstrip("-").isdigit():
-                owner = _vault_mod.vault_contains_id(client, registry, item_id)
+                owner, _logical, unknown = _vault_mod.classify_id(client, registry, item_id)
+                if unknown:
+                    _err(f"Refusing to share {item_id}: vault ancestry cannot be decided.")
+                    raise SystemExit(1)
             else:
                 _id, _item = _resolve_item(client, item_id)
+                target_id = _id
                 owner = _vault_for_root(registry, _item.get("_VaultRoot"))
         except SystemExit:
             raise
         except _vault_mod.VaultError as e:
             _err(e)
+            raise SystemExit(1)
+        except DegooAPIError as e:
+            _err(f"Cannot verify vault ancestry for {item_id}: {e}")
             raise SystemExit(1)
         if owner is not None and not allow_vault:
             _err(
@@ -3516,11 +3780,11 @@ def share(item_id: str, usernames: tuple[str, ...], allow_vault: bool, output_fo
             )
             raise SystemExit(1)
     try:
-        client.share(item_id, list(usernames) if usernames else None)
+        client.share(target_id, list(usernames) if usernames else None)
         if _want_json(output_format):
-            console.print(_json_output({"ok": True, "item_id": item_id}))
+            console.print(_json_output({"ok": True, "item_id": target_id}))
         else:
-            console.print(f"[green]✓[/green] Shared item {item_id}")
+            console.print(f"[green]✓[/green] Shared item {target_id}")
     except DegooAPIError as e:
         _err(e)
         raise SystemExit(1)
@@ -3530,14 +3794,24 @@ def share(item_id: str, usernames: tuple[str, ...], allow_vault: bool, output_fo
 @click.argument("item_id")
 @_OUTPUT_OPTION
 def unshare(item_id: str, output_format: Optional[str]):
-    """Remove sharing from an item."""
+    """Remove sharing from an item (path or numeric ID)."""
     client = _client()
+    registry = _vault_registry()
+    target_id = item_id
+    if registry and not item_id.lstrip("-").isdigit():
+        try:
+            target_id, _item = _resolve_item(client, item_id)
+        except SystemExit:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _err(f"Not found: {item_id} ({e})")
+            raise SystemExit(1)
     try:
-        client.unshare(item_id)
+        client.unshare(target_id)
         if _want_json(output_format):
-            console.print(_json_output({"ok": True, "item_id": item_id}))
+            console.print(_json_output({"ok": True, "item_id": target_id}))
         else:
-            console.print(f"[green]✓[/green] Unshared item {item_id}")
+            console.print(f"[green]✓[/green] Unshared item {target_id}")
     except DegooAPIError as e:
         _err(e)
         raise SystemExit(1)
@@ -3783,30 +4057,48 @@ def vault_keygen(out_path: str, force: bool, output_format: Optional[str]) -> No
         # Never write through a symlink: it could redirect the key elsewhere.
         _err(f"Refusing to write key through symlink: {path}")
         raise SystemExit(1)
-    if path.exists() and not force:
-        _err(f"Key file already exists: {path} (use --force to overwrite)")
-        raise SystemExit(1)
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(str(path), flags, 0o600)
-    except FileExistsError as e:  # pragma: no cover — narrow symlink race
-        _err(f"Refusing to write key: {path} changed under us ({e})")
-        raise SystemExit(1)
-    except OSError as e:
-        _err(f"Cannot write key file {path}: {e}")
-        raise SystemExit(1)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(secrets.token_bytes(32))
-    except Exception:
+    if not force:
+        # Exclusive creation: concurrent keygen runs cannot silently replace
+        # each other's key without --force.
         try:
-            os.unlink(path)
-        except OSError:
-            pass
-        raise
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            _err(f"Key file already exists: {path} (use --force to overwrite)")
+            raise SystemExit(1)
+        except OSError as e:
+            _err(f"Cannot write key file {path}: {e}")
+            raise SystemExit(1)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(secrets.token_bytes(32))
+        except Exception:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+    else:
+        # Forced replacement goes through a fully-written private temp file so
+        # a failure never truncates the existing key into a partial one.
+        import tempfile as _tempfile
+
+        try:
+            fd, tmp_name = _tempfile.mkstemp(dir=str(path.parent), prefix=".keygen-", suffix=".tmp")
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(secrets.token_bytes(32))
+                os.replace(tmp_name, path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError as e:
+            _err(f"Cannot write key file {path}: {e}")
+            raise SystemExit(1)
     try:
         os.chmod(path, 0o600)
     except OSError:

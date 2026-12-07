@@ -533,16 +533,24 @@ def test_cli_upload_encrypts_name_and_content(tmp_path):
     reg = VaultRegistry([vault])
     captured: list[tuple[str, bytes, str]] = []
 
-    staged_sizes: dict[str, int] = {}
+    staged: dict[str, tuple[str, str, int]] = {}  # id -> (stored name, parent id, size)
 
     def fake_upload(filepath, parent_id="0", *, name=None, progress_callback=None, **kw):
         data = Path(filepath).read_bytes()
         captured.append((name or Path(filepath).name, data, str(parent_id)))
-        staged_sizes["new-id-1"] = len(data)
+        staged["new-id-1"] = (name or Path(filepath).name, str(parent_id), len(data))
         return "new-id-1"
 
     def fake_get_item(item_id):
-        return {"ID": str(item_id), "Size": str(staged_sizes.get(str(item_id), -1)), "URL": "https://cdn.example/f"}
+        stored, pid, size = staged.get(str(item_id), ("?", "?", -1))
+        return {
+            "ID": str(item_id),
+            "Name": stored,
+            "ParentID": pid,
+            "Size": str(size),
+            "Category": 6,
+            "URL": "https://cdn.example/f",
+        }
 
     tree = _FakeTree()
     tree.add("1", "0", "Web", category=2)
@@ -577,17 +585,25 @@ def test_cli_upload_recursive_uses_encrypted_dirs(tmp_path):
         mkdir_names.append(name)
         return "4242"
 
-    staged_sizes: dict[str, int] = {}
+    staged: dict[str, tuple[str, str, int]] = {}  # id -> (stored name, parent id, size)
 
     def fake_upload(filepath, parent_id="0", *, name=None, **kw):
-        staged_sizes["new-id"] = Path(filepath).stat().st_size
+        staged["new-id"] = (name or Path(filepath).name, str(parent_id), Path(filepath).stat().st_size)
         return "new-id"
 
     def fake_get_item(item_id):
         # get_item("4242") used for mkdir recovery — return a ghost folder entry.
         if str(item_id) == "4242":
             return {"ID": "4242", "Name": "ghost", "Category": 2, "ParentID": "3", "URL": ""}
-        return {"ID": str(item_id), "Size": str(staged_sizes.get(str(item_id), -1))}
+        stored, pid, size = staged.get(str(item_id), ("?", "?", -1))
+        return {
+            "ID": str(item_id),
+            "Name": stored,
+            "ParentID": pid,
+            "Size": str(size),
+            "Category": 6,
+            "URL": "https://cdn.example/f",
+        }
 
     tree = _FakeTree()
     tree.add("1", "0", "Web", category=2)
@@ -663,10 +679,10 @@ def test_collect_download_tasks_skip_existing_logical(tmp_path):
     local.mkdir()
     (local / "private" / "report.csv").parent.mkdir(parents=True, exist_ok=True)
     (local / "private" / "report.csv").write_text("already here")
-    tasks, incomplete = _collect_download_tasks(
+    tasks, incomplete, corrupt, foreign = _collect_download_tasks(
         mock, "3", "private", local, skip_existing=True, _vault=vault, _logical_parent="/Web/Backups/private"
     )
-    assert not incomplete
+    assert not incomplete and not corrupt and not foreign
     names = [t[1] for t in tasks]
     assert "report.csv" not in names  # skipped by logical name
     assert "img.jpg" in names  # nested file still collected
@@ -774,7 +790,7 @@ def test_foreign_folder_id_as_move_dest_refused():
     with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
         result = _runner().invoke(main, ["mv", "/Web/note.txt", "21/"])
     assert result.exit_code == 1, result.output
-    assert "encryption boundaries" in result.output
+    assert "foreign entry" in result.output and "usable logical name" in result.output
     assert mock.move.call_count == 0
 
 
@@ -941,7 +957,7 @@ def test_upload_registration_mismatch_fails(tmp_path):
     with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 1, result.output
-    assert "registered with size" in result.output
+    assert "not retrievable" in result.output and "size is 1, expected 42" in result.output
 
 
 def test_share_vault_item_needs_allow_vault():
@@ -1036,3 +1052,378 @@ def test_item_json_uses_logical_path():
     assert payload["name"] == "report.csv"
     assert payload["path"] == "/Web/Backups/private/report.csv"
     assert payload["stored_name"].startswith("c1_")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Second review round: fail-closed follow-ups must fail without their fix.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_resolve_parent_uses_absolute_path(tmp_path):
+    """A relative dest is classified and resolved at the same absolute path."""
+    from cligoo.cli import _resolve_parent_id
+
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    mock = _mock_from_tree(tree)
+    seen: list[str] = []
+    orig_resolve = tree.resolve_path
+
+    def spy(path):
+        seen.append(path)
+        return orig_resolve(path)
+
+    mock.resolve_path.side_effect = spy
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        patch("cligoo.cli._load_cwd", return_value="/Web/Backups"),
+        _patch_vault_registry(VaultRegistry([vault])),
+    ):
+        assert _resolve_parent_id(mock, "private") == "3"
+    assert seen and all(p.startswith("/") for p in seen), seen
+
+
+def test_unknown_ancestry_mutation_refused():
+    """An ID whose ancestry cannot be decided is never treated as plaintext."""
+    good = _make_vault("/Web/good")
+    bad = _make_vault("/Web/missing")
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "good", category=2)
+    tree.add("9", "1", "note.txt", category=6, url="https://cdn.example/n")
+    mock = _mock_from_tree(tree)
+
+    def resolve_one(path):
+        return {"ID": "2", "Name": "good", "Category": 2, "ParentID": "1"} if path == "/Web/good" else None
+
+    mock.resolve_path.side_effect = resolve_one
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([good, bad])):
+        result = _runner().invoke(main, ["rm", "9"])
+    assert result.exit_code == 1, result.output
+    assert "cannot be decided" in result.output
+    assert mock.delete.call_count == 0
+
+
+def test_recursive_restore_refuses_corrupt(tmp_path):
+    """Corrupt entries are never published: the restore fails instead."""
+    vault, tree, logical = _vault_tree()
+    tree.add("13", "3", "c1_broken", category=6, url="https://cdn.example/z")
+    mock = _mock_from_tree(tree)
+    outdir = tmp_path / "restore"
+    outdir.mkdir()
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web/Backups/private", "-t", str(outdir), "-r"])
+    assert result.exit_code == 1, result.output
+    assert "not restored" in result.output
+    assert not (outdir / "private" / "c1_broken").exists()
+
+
+def test_recursive_restore_downloads_foreign_raw(tmp_path):
+    """Foreign entries are restored byte-identical under raw names, explicitly."""
+    vault, tree, logical = _vault_tree()
+    payloads = {
+        "10": b"vault file one",
+        "12": b"vault file two",
+        "13": b"foreign bytes, untouched",
+    }
+    tree.add("13", "3", "plain-other.txt", category=6, url="https://cdn.example/z")
+
+    def fake_download(item_id, dest=".", *, name=None, progress_callback=None, overwrite=False):
+        dest = Path(dest)
+        if dest.is_dir():
+            dest = dest / (name or f"degoo_{item_id}")
+        payload = payloads[str(item_id)]
+        if str(item_id) == "13":
+            dest.write_bytes(payload)
+        else:
+            src = tmp_path / f"cipher-{item_id}.bin"
+            src.write_bytes(payload)
+            enc = tmp_path / f"cipher-{item_id}.enc"
+            encrypt_file(vault, src, enc)
+            dest.write_bytes(enc.read_bytes())
+        return dest
+
+    mock = _mock_from_tree(tree, download=fake_download)
+    outdir = tmp_path / "restore"
+    outdir.mkdir()
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web/Backups/private", "-t", str(outdir), "-r"])
+    assert result.exit_code == 0, result.output
+    assert (outdir / "private" / "plain-other.txt").read_bytes() == payloads["13"]
+    assert (outdir / "private" / "report.csv").read_bytes() == payloads["10"]
+    assert "1 foreign item(s) restored raw" in result.output
+
+
+def test_restore_reservation_claims_distinct_paths(tmp_path):
+    """Concurrent claims on one target yield distinct paths with no files."""
+    from cligoo.cli import _release_restore_path, _reserve_restore_path
+
+    dest = tmp_path / "report.pdf"
+    dest.write_bytes(b"existing")
+    first = _reserve_restore_path(dest, overwrite=False)
+    second = _reserve_restore_path(dest, overwrite=False)
+    assert first != second
+    assert first == dest.parent / "report (1).pdf"
+    assert not first.exists() and not second.exists()
+    _release_restore_path(first)
+    assert _reserve_restore_path(dest, overwrite=False) == first
+    _release_restore_path(first)
+    _release_restore_path(second)
+
+
+def test_recursive_walk_disambiguates_ghosts(tmp_path):
+    """URL-less Cat6 with overlay URL is a file; without is a folder."""
+    from cligoo.cli import _collect_download_tasks
+
+    vault, tree, logical = _vault_tree()
+    tree.add("30", "3", encrypt_name(vault, "maybe.bin"), category=6, url="")
+    mock = _mock_from_tree(tree)
+    mock.get_item.side_effect = lambda i: (
+        {"ID": "30", "URL": "https://cdn.example/m"} if str(i) == "30" else tree.get_item(str(i))
+    )
+    local = tmp_path / "r"
+    local.mkdir()
+    tasks, incomplete, corrupt, foreign = _collect_download_tasks(
+        mock, "3", "private", local, _vault=vault, _logical_parent="/Web/Backups/private"
+    )
+    assert not incomplete and not corrupt and not foreign
+    file_tasks = [t for t in tasks if t[1] == "maybe.bin"]
+    assert len(file_tasks) == 1 and file_tasks[0][4] is vault
+    # Overlay without URL -> folder branch (recursed; the empty fake child list keeps it silent).
+    mock.get_item.side_effect = lambda i: {"ID": "30", "URL": ""} if str(i) == "30" else tree.get_item(str(i))
+    tasks, incomplete, corrupt, foreign = _collect_download_tasks(
+        mock, "3", "private", local, _vault=vault, _logical_parent="/Web/Backups/private"
+    )
+    assert [t[1] for t in tasks if t[1] == "maybe.bin"] == []
+
+
+def test_api_download_leaves_no_partial_on_failure(tmp_path):
+    """Exhausted CDN retries raise without leaving partial or temp files."""
+    from unittest.mock import patch as _patch
+
+    import httpx
+
+    from cligoo.api import DegooAPIError, DegooClient
+
+    client = DegooClient.__new__(DegooClient)
+    client.get_item = lambda i: {"ID": i, "Name": "f.bin", "URL": "https://cdn.example/f"}
+    dest = tmp_path / "f.bin"
+    with _patch.object(httpx, "stream", side_effect=httpx.ConnectError("down")):
+        with _patch("time.sleep", return_value=None):
+            try:
+                client.download("1", dest)
+            except DegooAPIError as e:
+                assert "3 attempts" in str(e)
+            else:
+                raise AssertionError("expected DegooAPIError")
+    assert not dest.exists()
+    assert list(tmp_path.glob(".cligoo-dl-*.part")) == []
+
+
+def test_mkdir_existing_logical_refused():
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["mkdir", "/Web/Backups/private/docs"])
+    assert result.exit_code == 1, result.output
+    assert "already exists" in result.output
+    assert mock.mkdir.call_count == 0
+
+
+def test_cp_incoming_collision_refused():
+    vault, tree, logical = _vault_tree()
+    # A vault file that already exists under the destination (logical name).
+    tree.add("15", "11", encrypt_name(vault, "report.csv"), category=6, url="https://cdn.example/dup")
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["cp", "/Web/Backups/private/report.csv", "/Web/Backups/private/docs/"])
+    assert result.exit_code == 1, result.output
+    assert "already holds" in result.output
+    assert mock.move.call_count == 0
+    # Copying into a foreign (plaintext) folder inside the vault is refused:
+    # it has no usable logical identity.
+    tree.add("16", "3", "rawdir", category=2)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["cp", "/Web/Backups/private/report.csv", "16"])
+    assert result.exit_code == 1, result.output
+    assert "usable logical name" in result.output
+
+
+def test_share_path_uses_resolved_id():
+    vault, tree, logical = _vault_tree()
+    shared_with: list = []
+    mock = _mock_from_tree(tree, share=lambda i, u=None: shared_with.append(i))
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["share", "/Web/Backups/private/report.csv", "--allow-vault"])
+    assert result.exit_code == 0, result.output
+    assert shared_with == ["10"]
+
+
+def test_unshare_path_uses_resolved_id():
+    vault, tree, logical = _vault_tree()
+    unshared: list = []
+    mock = _mock_from_tree(tree, unshare=lambda i: unshared.append(i))
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["unshare", "/Web/Backups/private/report.csv"])
+    assert result.exit_code == 0, result.output
+    assert unshared == ["10"]
+
+
+def test_batch_duplicate_logical_targets_refused(tmp_path):
+    """Two inputs claiming one logical name in one batch are refused pre-write."""
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    local = tmp_path / "dup.txt"
+    local.write_bytes(b"x")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "already targeted" in result.output and "batch" in result.output
+    assert mock.upload.call_count == 0
+
+
+def test_dedup_verified_skip_and_mismatch(tmp_path):
+    """A confirmed duplicate skips only after the existing entry verifies."""
+    from cligoo.api import DegooAlreadyExistsError
+
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+
+    def boom_upload(fp, pid="0", **kw):
+        raise DegooAlreadyExistsError("already there")
+
+    mock = _mock_from_tree(tree, upload=boom_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+
+    def resolved_entry(pid, name):
+        return {
+            "ID": "55",
+            "Name": name,  # echo the requested stored name (random per upload)
+            "ParentID": str(pid),
+            "Size": "42",
+            "Category": 6,
+            "URL": "https://cdn.example/s",
+        }
+
+    mock.resolve_path_under = resolved_entry
+    local = tmp_path / "same.txt"
+    local.write_bytes(b"0123456789")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 0, result.output
+    assert "skipped" in result.output.lower()
+
+    # Mismatched existing entry turns the skip into a failure.
+    def bad_entry(pid, name):
+        entry = resolved_entry(pid, name)
+        entry["Size"] = "1"
+        return entry
+
+    mock.resolve_path_under = bad_entry
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "not retrievable" in result.output
+
+
+def test_all_skipped_reports_counts(tmp_path):
+    """A fully skipped recursive rerun reports skipped instead of zero/empty."""
+    vault, tree, logical = _vault_tree()
+    mock = _mock_from_tree(tree, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+
+    def fake_upload(fp, pid="0", **kw):
+        raise AssertionError("no upload should happen when everything is skipped")
+
+    mock.upload.side_effect = fake_upload
+    # "docs"/"img.jpg" already exist logically in the fixture tree.
+    local = tmp_path / "docs"
+    local.mkdir()
+    (local / "img.jpg").write_text("already there")
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private", "-r"])
+    assert result.exit_code == 0, result.output
+    assert "1 skipped" in result.output
+    assert mock.upload.call_count == 0
+
+
+def test_printable_raw_key_accepted(tmp_path):
+    from cligoo.vault import load_master_key
+
+    key = tmp_path / "printable.key"
+    key.write_bytes(b"A" * 32)
+    assert load_master_key(str(key)) == b"A" * 32
+
+
+def test_intermediate_ambiguity_refused():
+    """Ambiguity below the final component also fails closed."""
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    tree.add("20", "3", encrypt_name(vault, "dup"), category=2)
+    tree.add("21", "3", encrypt_name(vault, "dup"), category=2)
+    tree.add("22", "20", encrypt_name(vault, "leaf.txt"), category=6, url="https://cdn.example/l")
+    mock = _mock_from_tree(tree)
+    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+        result = _runner().invoke(main, ["download", "/Web/Backups/private/dup/leaf.txt", "-t", "."])
+    assert result.exit_code == 1, result.output
+    assert "Ambiguous logical name" in result.output
+
+
+def test_verify_retries_delayed_registration(tmp_path):
+    """Registration that appears after a delay still verifies."""
+    from cligoo.api import DegooAPIError
+
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    calls: list = []
+
+    def flaky_upload(fp, pid="0", **kw):
+        data = Path(fp).read_bytes()
+        calls.append((fp, pid, kw.get("name"), len(data)))
+        return "new-id-7"
+
+    mock = _mock_from_tree(tree, upload=flaky_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+    attempts = {"n": 0}
+
+    def counting_get(item_id):
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise DegooAPIError("not yet visible")
+        stored, pid, size = calls[0][2], calls[0][1], calls[0][3]
+        return {
+            "ID": str(item_id),
+            "Name": stored,
+            "ParentID": pid,
+            "Size": str(size),
+            "Category": 6,
+            "URL": "https://cdn.example/f",
+        }
+
+    def counting_get_classify_aware(item_id):
+        # Classification walks (parents) always succeed; only the fresh
+        # registration is delayed.
+        if str(item_id) != "new-id-7":
+            return tree.get_item(str(item_id))
+        return counting_get(item_id)
+
+    mock.get_item.side_effect = counting_get_classify_aware
+    local = tmp_path / "f.txt"
+    local.write_text("delayed visibility")
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 0, result.output
+    assert attempts["n"] >= 3

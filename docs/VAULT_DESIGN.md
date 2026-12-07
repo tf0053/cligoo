@@ -65,19 +65,33 @@ go over the wire. No separate pre/post command is required.
 ## Guarantee scope (v1)
 
 - AES-GCM authenticates every stored byte: tampered, truncated or wrong-key
-  data fails closed and never reaches the restore path. Uploads verify that
-  the registered entry is readable at the exact ciphertext size; failures and
-  storage-policy rejections are errors, never silent skips.
-- Item identity comes from the Degoo ID plus logical-name resolution. Names
-  and contents are authenticated independently per object: swapping two
-  *valid* blobs that share one key is not detected in v1. Cross-key and
-  bit-level tampering are detected.
+  data fails closed and never reaches the restore path. Corrupt names are
+  never published (the restore fails naming them); foreign entries are
+  restored byte-identical under raw names and reported as such. Uploads
+  verify that the registered entry has the expected stored name, parent,
+  non-folder type, exact ciphertext size and a download URL, with bounded
+  retries; failures and storage-policy rejections are errors, never silent
+  skips, and confirmed duplicates are re-verified before counting a skip.
+- Item identity comes from the Degoo ID plus logical-name resolution, decided
+  once per command from a single config snapshot. Ancestry that cannot be
+  decided (unresolvable roots, failed lookups) is *unknown*, never plaintext:
+  reads proceed marked, mutations refuse. Names and contents are authenticated
+  independently per object: swapping two *valid* blobs that share one key is
+  not detected in v1. Cross-key and bit-level tampering are detected.
+- Every level of a logical path must resolve unambiguously (the Degoo
+  folder/ghost pair counts once); path operations never pick among distinct
+  duplicates, while explicit numeric IDs stay usable for repair. One upload
+  batch cannot claim the same parent + logical name twice. Reserved vault
+  paths cannot be populated from outside, and vault roots/ancestors cannot be
+  moved, renamed or deleted while configured.
 - Staging budget: each upload holds one ciphertext; each download can hold
-  one ciphertext plus one plaintext transiently; workers bound concurrency.
-  Ciphertext is staged on the destination filesystem (atomic publish) and
-  cleaned up per file; an interrupted run may leave staging files behind and
-  must be re-run (uploads are idempotent: logical folders are reused,
-  existing logical files are skipped).
+  one ciphertext plus one plaintext transiently; `workers` bound concurrency
+  (no aggregate byte cap in v1 — documented limitation). Ciphertext is
+  staged on the destination filesystem (atomic publish) and cleaned up per
+  file; restore targets are claimed without pre-creating files, so an
+  interrupted run leaves nothing a later `--skip-existing` could mistake for
+  a finished file. Re-uploads are idempotent: logical folders are reused,
+  existing logical files are skipped.
 - Same logical names must not be created twice by hand: distinct stored
   items decrypting to one name are treated as ambiguous and refused before
   mutation. Re-uploads reuse/skip instead of duplicating.

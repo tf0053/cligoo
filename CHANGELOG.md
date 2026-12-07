@@ -23,13 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `feed`/`trash`/`shared` show decrypted names where possible. Foreign or
   corrupt entries are shown untouched, never auto-migrated. JSON surfaces
   logical `name` plus `stored_name`/`vault`. See `docs/VAULT_DESIGN.md`.
-- **54 vault tests** (`tests/test_vault.py`): name/content round-trips
+- **71 vault tests** (`tests/test_vault.py`): name/content round-trips
   (unicode, empty, binary, 3 MiB streamed), wrong-key/unknown-version/
   traversal rejection, prefix-boundary matching, mocked upload/download
   SHA-256 equality, logical skip-existing, boundary refusals, plus review
   follow-ups (malformed config, root/ancestor guards, foreign ancestry,
-  ambiguous names, incomplete walks, collision/registration/size policies,
-  ciphertext sharing, symlink refusal).
+  unknown IDs, intermediate ambiguity, incomplete/corrupt/foreign walks,
+  ghost disambiguation, reservation, batch/placement collisions, verified
+  registration and dedup, delayed visibility, size caps, ciphertext sharing
+  by resolved ID, symlink-safe keygen, raw printable keys).
 
 ### Fixed (review follow-ups)
 
@@ -61,6 +63,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--allow-vault`; `vault-keygen` refuses symlinks.
 - Alternate install lists (`requirements.txt`, `setup.py`) now include
   `cryptography>=41`.
+- One config snapshot per upload; the vault decision is verified against the
+  resolved parent ID (relative destinations classify and resolve together).
+  Undecidable ancestry (failed lookups, unresolvable roots) fails closed and
+  is never treated as plaintext. Intermediate path components must resolve
+  unambiguously; explicit IDs still repair reported duplicates.
+- Recursive restores refuse corrupt names, report foreign entries restored
+  raw, disambiguate ghost folders via overlay, claim restore targets without
+  pre-created files, and resolve `share`/`unshare` paths to IDs (vault
+  `share` by ID also honors `--allow-vault`).
+- Upload registration requires matching name, parent, size and download URL
+  with bounded retries; confirmed duplicates re-verify before skipping;
+  one batch cannot claim the same logical target twice; all-skipped runs
+  report their skip counts. Raw downloads stream to temp files and publish
+  atomically with CDN retry cleanup.
+- `vault-keygen` uses exclusive creation (and temp+rename for `--force`),
+  rejects symlinks, and 32 printable bytes count as a raw key. Strict config
+  reads distinguish unreadable files from absent ones.
 
 ## [0.1.1] — 2026-03-15
 

@@ -707,14 +707,20 @@ Transparent commands: `upload`, `download` (single + `-r`), `ls`, `tree`,
 `search` needs `--vault-scan PATH` to match encrypted names (`--no-server` for
 a local-only scan). Moves/copies across a vault boundary are refused
 (re-encrypt via download + upload); vault roots and their ancestors cannot be
-moved, renamed or deleted while configured. Re-uploads reuse existing logical
-folders and skip existing logical files instead of duplicating; colliding or
-ambiguous logical names are refused before any write. Uploads verify the
-registered ciphertext size and the account `FileSizeLimit` before staging.
-`feed`/`trash`/`shared` show decrypted names where possible. Foreign items
-written by other clients are shown untouched, never auto-migrated. `share` of
-a vault item needs `--allow-vault` (ciphertext sharing); `unshare` is always
-allowed.
+moved, renamed or deleted while configured, and reserved vault paths cannot be
+populated from outside. Re-uploads reuse existing logical folders and skip
+existing logical files instead of duplicating; colliding or ambiguous logical
+names are refused before any write (an explicit numeric ID still repairs a
+reported duplicate). Uploads resolve the destination once, verify the
+registered entry (name, parent, size, download URL) with bounded retries, and
+check the account `FileSizeLimit` before staging. Downloads verify every
+transfer before publishing, stage on the destination filesystem, and refuse
+corrupt names, symlink escapes, and unusable destinations; foreign entries are
+restored byte-identical under raw names and reported as such, never decrypted.
+`feed`/`trash`/`shared` show decrypted names where possible (context-free
+guesses are marked, never trusted as membership proof). `share`/`unshare`
+resolve paths to IDs first; vault `share` needs `--allow-vault` (ciphertext
+sharing).
 
 JSON keeps `name` logical and adds `stored_name` + `vault`; `size_bytes` is
 always stored (encrypted, +32 B) bytes.
