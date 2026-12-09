@@ -598,7 +598,12 @@ class DegooClient:
         form_data["signature"] = auth_data["Signature"]
         # GCS key format (required by the policy): {KeyPrefix}{ext}/{checksum}.{ext}
         # e.g. "ADfzPh/6tnxDg/pdf/ChQVgjMd4f9UAnRnJNB8-dCTOpsPLBAA.pdf"
-        ext = Path(filename).suffix.lstrip(".").lower() or "bin"
+        # A filename without a suffix maps to ext "unknown" server-side: the
+        # issued policy requires $key to start with ".../unknown/<checksum>",
+        # so sending ".../bin/..." is rejected with HTTP 403 (verified live;
+        # this bit suffix-less vault names as well as plain extension-less
+        # files).  Only the prefix is policy-checked; the tail mirrors it.
+        ext = Path(filename).suffix.lstrip(".").lower() or "unknown"
         form_data["key"] = f"{key_prefix}{ext}/{checksum}.{ext}"
         form_data["Content-Type"] = content_type
         if auth_data.get("ACL"):
