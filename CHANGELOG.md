@@ -84,6 +84,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Verified restores publish via hard link (atomic, cross-process safe;
   `--overwrite` keeps last-wins replace). `[[vault]]` strictly requires a
   list of tables — a bare `[vault]` table is a config error.
+- Live-transfer hardening (verified against real Degoo): suffix-less GCS keys
+  use the server's `unknown` ext (suffix-less names were rejected with HTTP
+  403); mkdir recovery re-resolves the Cat-2 parent every round with a longer
+  bound for ghost-promotion lag; ghost placeholders are reused via overlay
+  confirmation; registration polling covers multi-minute URL propagation and
+  names the pending state explicitly.
 
 ## [0.1.1] — 2026-03-15
 
