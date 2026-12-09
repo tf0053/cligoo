@@ -87,11 +87,14 @@ go over the wire. No separate pre/post command is required.
 - Staging budget: each upload holds one ciphertext; each download can hold
   one ciphertext plus one plaintext transiently; `workers` bound concurrency
   (no aggregate byte cap in v1 — documented limitation). Ciphertext is
-  staged on the destination filesystem (atomic publish) and cleaned up per
-  file; restore targets are claimed without pre-creating files, so an
-  interrupted run leaves nothing a later `--skip-existing` could mistake for
-  a finished file. Re-uploads are idempotent: logical folders are reused,
-  existing logical files are skipped.
+  staged on the destination filesystem and cleaned up per file; restore
+  targets are claimed without pre-creating files, so an interrupted run
+  leaves nothing a later `--skip-existing` could mistake for a finished
+  file. The verified publish is a hard link (atomic, refused when the target
+  already exists), so concurrent restores from separate processes fall
+  through to the next numbered copy instead of racing; `--overwrite` keeps
+  last-wins replace semantics. Re-uploads are idempotent: logical folders
+  are reused, existing logical files are skipped.
 - Same logical names must not be created twice by hand: distinct stored
   items decrypting to one name are treated as ambiguous and refused before
   mutation. Re-uploads reuse/skip instead of duplicating.
@@ -101,10 +104,11 @@ go over the wire. No separate pre/post command is required.
 
 ## Validation
 
-- `tests/test_vault.py`: name/content round-trips (unicode, empty, binary,
-  3MiB streamed), wrong-key/unknown-version/traversal rejection,
-  prefix-boundary matching, mocked upload/download SHA-256 equality,
-  logical skip-existing, cross-boundary mv refusal, malformed-config refusal,
-  root/ancestor guards, ambiguous-name refusal, incomplete-walk failure.
+- `tests/test_vault.py` (75 tests): name/content round-trips (unicode,
+  empty, binary, 3MiB streamed), wrong-key/unknown-version/traversal
+  rejection, prefix-boundary matching, mocked upload/download SHA-256
+  equality, logical skip-existing, cross-boundary mv refusal,
+  malformed-config refusal, root/ancestor guards, ambiguous-name refusal,
+  incomplete-walk failure, cross-process publish races, strict config shape.
 - Live transfer against an empty remote test root is still required before
   production use (no credentials in this environment); see PR description.

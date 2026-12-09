@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `feed`/`trash`/`shared` show decrypted names where possible. Foreign or
   corrupt entries are shown untouched, never auto-migrated. JSON surfaces
   logical `name` plus `stored_name`/`vault`. See `docs/VAULT_DESIGN.md`.
-- **71 vault tests** (`tests/test_vault.py`): name/content round-trips
+- **75 vault tests** (`tests/test_vault.py`): name/content round-trips
   (unicode, empty, binary, 3 MiB streamed), wrong-key/unknown-version/
   traversal rejection, prefix-boundary matching, mocked upload/download
   SHA-256 equality, logical skip-existing, boundary refusals, plus review
@@ -31,7 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unknown IDs, intermediate ambiguity, incomplete/corrupt/foreign walks,
   ghost disambiguation, reservation, batch/placement collisions, verified
   registration and dedup, delayed visibility, size caps, ciphertext sharing
-  by resolved ID, symlink-safe keygen, raw printable keys).
+  by resolved ID, symlink-safe keygen, raw printable keys, link-based
+  publish races, strict `[[vault]]` list shape).
 
 ### Fixed (review follow-ups)
 
@@ -80,6 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `vault-keygen` uses exclusive creation (and temp+rename for `--force`),
   rejects symlinks, and 32 printable bytes count as a raw key. Strict config
   reads distinguish unreadable files from absent ones.
+- Verified restores publish via hard link (atomic, cross-process safe;
+  `--overwrite` keeps last-wins replace). `[[vault]]` strictly requires a
+  list of tables — a bare `[vault]` table is a config error.
 
 ## [0.1.1] — 2026-03-15
 

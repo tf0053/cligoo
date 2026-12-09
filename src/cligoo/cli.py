@@ -2433,7 +2433,13 @@ def _reserve_restore_path(dest: Path, *, overwrite: bool) -> Path:
     The claim lives in a process-wide set under a lock, so concurrent workers
     pick distinct numbered copies and an interrupted run leaves no empty
     placeholder that a later ``--skip-existing`` could mistake for a real
-    restore.      Only the verified publish step creates the file (atomically).
+    restore.  Only the verified publish step creates the file (atomically).
+
+    The in-memory claim covers one process; cross-process races are closed by
+    the publisher, which hard-links (not replaces) the verified file and
+    retries with the next numbered copy when another process won the same
+    name.  Documented scope: two processes restoring with ``--overwrite``
+    keep last-wins semantics.
     """
     with _RESTORE_RESERVE_LOCK:
         if overwrite:
@@ -2489,10 +2495,14 @@ def _download_one_vault(
     # Claim the target before any byte is written; no file is created until
     # the verified publish step, so interruption leaves no placeholder that a
     # later --skip-existing could mistake for a completed restore.
-    dest = _reserve_restore_path(dest, overwrite=overwrite)
-    if dest.resolve().parent != anchor and anchor not in dest.resolve().parents:
-        _release_restore_path(dest)
-        raise RuntimeError(f"Refusing to restore outside the destination tree: {dest}")
+    base_dest = _reserve_restore_path(dest, overwrite=overwrite)
+    try:
+        if base_dest.resolve().parent != anchor and anchor not in base_dest.resolve().parents:
+            raise RuntimeError(f"Refusing to restore outside the destination tree: {base_dest}")
+    except Exception:
+        _release_restore_path(base_dest)
+        raise
+    dest = base_dest
 
     display = name_override or logical_name
     task_id = progress.add_task(f"↓ {display}", total=None)
@@ -2516,9 +2526,7 @@ def _download_one_vault(
                 _vault_mod.decrypt_file(vault, stored_tmp, plain_tmp)
             except _vault_mod.VaultError as e:
                 raise RuntimeError(str(e)) from e
-            import os as _os
-
-            _os.replace(plain_tmp, dest)
+            _publish_restored_file(plain_tmp, dest, overwrite=overwrite)
         progress.remove_task(task_id)
         return dest
     except (DegooAPIError, FileNotFoundError, OSError, RuntimeError) as e:
@@ -2526,6 +2534,35 @@ def _download_one_vault(
         raise RuntimeError(str(e)) from e
     finally:
         _release_restore_path(dest)
+
+
+def _publish_restored_file(plain_tmp: Path, dest: Path, *, overwrite: bool) -> None:
+    """Publish verified plaintext at *dest* without leaving partial files.
+
+    Without ``--overwrite`` the publish is a hard link, which the filesystem
+    creates atomically and refuses when the target already exists.  That makes
+    the in-memory reservation race-free across processes too: if another
+    process published the same numbered copy first, the link fails and the
+    caller picks the next name.  ``--overwrite`` keeps last-wins ``os.replace``
+    semantics.  Either way a failed or interrupted run leaves no placeholder
+    or partial file behind.
+    """
+    import os as _os
+
+    if overwrite:
+        _os.replace(plain_tmp, dest)
+        return
+    for _ in range(100):
+        try:
+            _os.link(plain_tmp, dest)
+            return
+        except FileExistsError:
+            # Another process published this numbered copy first: release the
+            # stale claim and pick the next free name (the exists() check in
+            # _reserve_restore_path now skips the taken one).
+            _release_restore_path(dest)
+            dest = _reserve_restore_path(dest, overwrite=False)
+    raise RuntimeError(f"Could not publish restored file {dest}: target keeps changing under us")
 
 
 def _collect_download_tasks(

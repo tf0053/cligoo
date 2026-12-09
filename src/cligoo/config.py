@@ -316,7 +316,9 @@ def get_vault_entries() -> list[dict]:
     """Return the raw ``[[vault]]`` entries from config.toml (``[]`` when unconfigured).
 
     Each entry is a dict with ``remote`` and ``key_file`` keys.  Validation
-    (nesting, key loading) happens in :mod:`cligoo.vault`.
+    (nesting, key loading) happens in :mod:`cligoo.vault`.  Only a list of
+    tables is accepted — a bare ``[vault]`` table is a likely user mistake
+    and must not be silently treated as one vault.
 
     Raises :class:`ConfigError` when the config file is unreadable or the
     ``vault`` value has the wrong shape — a misconfigured vault must never
@@ -326,10 +328,8 @@ def get_vault_entries() -> list[dict]:
     if "vault" not in data:
         return []
     entries = data["vault"]
-    if isinstance(entries, dict):
-        entries = [entries]
     if not isinstance(entries, list):
-        raise ConfigError(f"Invalid 'vault' section in {TOML_FILE}: expected a list of tables")
+        raise ConfigError(f"Invalid 'vault' section in {TOML_FILE}: expected a list of [[vault]] tables")
     for entry in entries:
         if not isinstance(entry, dict):
             raise ConfigError(f"Invalid 'vault' entry in {TOML_FILE}: expected a table, got {entry!r}")

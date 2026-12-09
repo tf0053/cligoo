@@ -1427,3 +1427,81 @@ def test_verify_retries_delayed_registration(tmp_path):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 0, result.output
     assert attempts["n"] >= 3
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Third review round: cross-process publish and strict config shape.
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def test_publish_retries_when_link_loses_race(tmp_path):
+    """A hard-link loss against a concurrent publisher picks the next copy."""
+    import os as _os
+
+    from cligoo.cli import _publish_restored_file
+
+    src = tmp_path / "plain.bin"
+    src.write_bytes(b"verified plaintext")
+    first = tmp_path / "report.pdf"
+    calls = {"n": 0}
+    real_link = _os.link
+
+    def flaky_link(existing, new, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Simulate another process publishing report.pdf first.
+            Path(new).write_bytes(b"other process won")
+            raise FileExistsError(new)
+        return real_link(existing, new, **kw)
+
+    with patch("os.link", side_effect=flaky_link):
+        _publish_restored_file(src, first, overwrite=False)
+    second = tmp_path / "report (1).pdf"
+    assert second.read_bytes() == b"verified plaintext"
+    assert first.read_bytes() == b"other process won"
+    assert calls["n"] == 2
+
+
+def test_publish_overwrite_still_replaces(tmp_path):
+    """--overwrite keeps last-wins replace semantics (documented scope)."""
+    from cligoo.cli import _publish_restored_file
+
+    src = tmp_path / "plain.bin"
+    src.write_bytes(b"new content")
+    dest = tmp_path / "report.pdf"
+    dest.write_bytes(b"old content")
+    with patch("os.link", side_effect=AssertionError("link must not be used with overwrite")):
+        _publish_restored_file(src, dest, overwrite=True)
+    assert dest.read_bytes() == b"new content"
+
+
+def test_vault_section_dict_form_rejected(tmp_path):
+    """A bare [vault] table is a config error, not one silent vault."""
+    from cligoo import config
+
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_text('[vault]\nremote = "/Web/x"\nkey_file = "/tmp/k.key"\n')
+    with (
+        patch.object(config, "TOML_FILE", toml_file),
+        patch.object(config, "CONFIG_FILE", tmp_path / "legacy.json"),
+    ):
+        with pytest.raises(config.ConfigError):
+            config.get_vault_entries()
+
+
+def test_vault_section_dict_form_cli_refuses(tmp_path):
+    """The CLI refuses to run instead of misreading a [vault] table."""
+    from cligoo import config
+
+    vault, tree, _logical = _vault_tree()
+    mock = _mock_from_tree(tree)
+    toml_file = tmp_path / "config.toml"
+    toml_file.write_text('[vault]\nremote = "/Web/x"\nkey_file = "/tmp/k.key"\n')
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        patch.object(config, "TOML_FILE", toml_file),
+        patch.object(config, "CONFIG_FILE", tmp_path / "legacy.json"),
+    ):
+        result = _runner().invoke(main, ["ls", "/"])
+    assert result.exit_code == 1, result.output
+    assert "Invalid [[vault]]" in result.output
