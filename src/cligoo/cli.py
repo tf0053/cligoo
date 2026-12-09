@@ -2066,14 +2066,17 @@ def _collect_upload_tasks(
     _mkdir_str = str(mkdir_result) if mkdir_result is not None else ""
     # A freshly created folder may take a moment to appear in the parent
     # listing (or in overlay lookups): poll with a bound before failing.
-    # Live transfers hit this; see the "delayed visibility" recovery tests.
+    # Live transfers hit this, with nested ghosts taking well over half a
+    # minute before the Cat-2 promotion is listable; see the "delayed
+    # visibility" recovery tests.
     # The Cat-2 promotion of the parent is re-resolved every round: polling a
     # ghost parent's listing can never succeed (ghost listings are always
     # empty), so the wait must observe the promotion, not just the clock.
     # (When reusing a logical folder there is nothing new to wait for: the
     # existing entry was already resolved above, so no resolve fallback runs
     # with the fresh — never created — stored name.)
-    for _attempt in range(10 if reuse_id is None else 1):
+    _mkdir_rounds = 20 if reuse_id is None else 1
+    for _attempt in range(_mkdir_rounds):
         if new_folder is None and not folder_existed and _mkdir_str.strip().isdigit():
             try:
                 new_folder = client.get_item(_mkdir_str.strip())
@@ -2092,7 +2095,8 @@ def _collect_upload_tasks(
                 new_folder = None
         if new_folder is not None:
             break
-        time.sleep(3)
+        if _attempt < _mkdir_rounds - 1:
+            time.sleep(5)
 
     if new_folder is None:
         if folder_existed:
