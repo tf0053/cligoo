@@ -1837,8 +1837,8 @@ def _verify_stored_registration(
     expected_size: int,
     upload_result: object,
     *,
-    attempts: int = 10,
-    delay: float = 3.0,
+    attempts: int = 24,
+    delay: float = 5.0,
 ) -> None:
     """Confirm the ciphertext is registered *retrievably*.
 
@@ -1846,8 +1846,12 @@ def _verify_stored_registration(
     recoverable object: re-resolve the entry and require the expected stored
     name, parent, non-folder type, exact ciphertext size *and* a download URL
     from the overlay — the raw downloader cannot fetch anything without one.
-    Registration can lag behind the metadata commit, so the check is retried
-    with bounded polling.  Anything else is a hard failure, never a skip.
+    Registration can lag behind the metadata commit (live transfers needed
+    minutes before the overlay exposed a download URL), so the check is
+    retried with bounded polling.  Anything else is a hard failure, never a
+    skip.  When the entry is registered at the right size but the URL is
+    still pending, the error says so explicitly: the data is stored and a
+    later download (or a remove + re-upload) converges.
     """
     file_id: Optional[str] = None
     if isinstance(upload_result, str) and upload_result and upload_result != "OK":
@@ -1879,13 +1883,17 @@ def _verify_stored_registration(
                 if actual_size != expected_size:
                     problems.append(f"size is {actual_size}, expected {expected_size}")
             if not item.get("URL"):
-                problems.append("entry has no download URL yet")
+                problems.append("entry has no download URL yet (registration pending)")
             if not problems:
                 return
             last_detail = "; ".join(problems)
         if attempt < max(1, attempts) - 1:
             time.sleep(delay)
-    raise RuntimeError(f"Upload of {stored_name} is not retrievable ({last_detail})")
+    raise RuntimeError(
+        f"Upload of {stored_name} is not retrievable ({last_detail}). "
+        "If the entry is registered at the right size, its URL may still be "
+        "propagating — retry the download later, or remove the entry and re-upload."
+    )
 
 
 def _upload_one_vault(
