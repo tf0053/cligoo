@@ -670,6 +670,109 @@ def test_cli_search_vault_scan_finds_logical_names():
     assert [it["name"] for it in payload["vault_items"]] == ["report.csv"]
 
 
+def test_collect_upload_tasks_retries_delayed_folder_visibility(tmp_path, monkeypatch):
+    """A freshly created folder that appears late still resolves (bounded poll)."""
+    from cligoo.cli import _collect_upload_tasks
+
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    mock = _mock_from_tree(tree)
+    mock.mkdir = lambda name, pid="0": "OK"  # no numeric ID: forces listing recovery
+    created = {"ID": "9", "Name": "placeholder", "Category": 2, "ParentID": "1"}
+    calls = {"n": 0}
+
+    def flaky_resolve(pid, name):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return None  # not yet visible in the parent listing
+        return dict(created, Name=name)
+
+    mock.resolve_path_under.side_effect = flaky_resolve
+    monkeypatch.setattr("cligoo.cli.time.sleep", lambda s: None)
+    local_dir = tmp_path / "data"
+    local_dir.mkdir()
+    (local_dir / "a.txt").write_text("x")
+    with _patch_vault_registry(VaultRegistry([vault])):
+        tasks, skipped = _collect_upload_tasks(
+            mock, local_dir, "1", (), _vault=None, _registry=None, _logical_parent=None
+        )
+    assert calls["n"] >= 3
+    assert [t[0].name for t in tasks] == ["a.txt"]
+
+
+def test_collect_upload_tasks_refreshes_cat2_parent_while_waiting(tmp_path, monkeypatch):
+    """Recovery re-resolves the Cat-2 parent each round (ghost listings stay empty)."""
+    from cligoo.cli import _collect_upload_tasks
+
+    vault = _make_vault()
+    created = {"ID": "21", "Name": "sub", "Category": 0, "ParentID": "20"}
+    mock = MagicMock()
+    mock.is_folder.side_effect = DegooClient.is_folder
+    mock.mkdir.return_value = "OK"  # no numeric ID: forces listing recovery
+    resolutions = {"parent": "20", "n": 0}
+
+    def fake_resolve(pid, name):
+        resolutions["n"] += 1
+        if str(pid) == "2" and name == "sub":
+            return dict(created, ParentID="20")
+        return None
+
+    mock.resolve_path_under.side_effect = fake_resolve
+    # Parent promotes from ghost "20" to real folder "2" on the second round.
+    mock_parent_resolver = MagicMock(side_effect=["20", "2", "2"])
+    monkeypatch.setattr("cligoo.cli.time.sleep", lambda s: None)
+    local_dir = tmp_path / "sub"
+    local_dir.mkdir()
+    (local_dir / "a.txt").write_text("x")
+    with _patch_vault_registry(VaultRegistry([vault])):
+        tasks, skipped = _collect_upload_tasks(
+            mock,
+            local_dir,
+            "20",
+            (),
+            _cat2_resolver=mock_parent_resolver,
+            _vault=None,
+            _registry=None,
+            _logical_parent=None,
+        )
+    assert mock_parent_resolver.call_count >= 2
+    assert [t[0].name for t in tasks] == ["a.txt"]
+    assert tasks[0][1] == "21"
+
+
+def test_collect_upload_tasks_reuses_cat0_ghost(tmp_path, monkeypatch):
+    """A Category-0 ghost left by an interrupted run is reused, not refused."""
+    from cligoo.cli import _collect_upload_tasks
+
+    vault = _make_vault()
+    ghost_stored = encrypt_name(vault, "data")
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    tree.add("9", "3", ghost_stored, category=0, url="")
+    mock = _mock_from_tree(tree)
+    mock.mkdir = lambda name, pid="0": (_ for _ in ()).throw(AssertionError("must reuse, not mkdir"))
+    mock.get_item.side_effect = lambda i: tree.get_item(str(i))
+    monkeypatch.setattr("cligoo.cli.time.sleep", lambda s: None)
+    local_dir = tmp_path / "data"
+    local_dir.mkdir()
+    (local_dir / "a.txt").write_text("x")
+    with _patch_vault_registry(VaultRegistry([vault])):
+        tasks, skipped = _collect_upload_tasks(
+            mock,
+            local_dir,
+            "3",
+            (),
+            _vault=vault,
+            _registry=VaultRegistry([vault]),
+            _logical_parent="/Web/Backups/private",
+        )
+    assert [t[0].name for t in tasks] == ["a.txt"]
+    assert tasks[0][1] == "9"  # uploads target the ghost's ID
+
+
 def test_collect_download_tasks_skip_existing_logical(tmp_path):
     from cligoo.cli import _collect_download_tasks
 

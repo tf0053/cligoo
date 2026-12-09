@@ -1749,6 +1749,26 @@ def _upload_one(
         raise RuntimeError(str(e)) from e
 
 
+def _is_reusable_remote_folder(client: "DegooClient", item: dict) -> bool:
+    """Tell a Degoo folder placeholder from a real file of the same logical name.
+
+    Freshly created folders live as Category 0/6 ghosts (Size 0, no URL) until
+    the first child is written, and empty folders may stay ghosts indefinitely.
+    A listing entry with a URL or a nonzero size is a real file and blocks
+    reuse; a URL-less zero-size entry is confirmed through the overlay (ghosts
+    have no download URL there either).  Overlay failures fail closed.
+    """
+    if client.is_folder(item):
+        return True
+    if item.get("URL") or str(item.get("Size") or "0") != "0":
+        return False
+    try:
+        overlay = client.get_item(str(item.get("ID", "")))
+    except DegooAPIError:
+        return False
+    return not overlay.get("URL")
+
+
 def _refuse_upload_crossing(
     local_roots: list[Path],
     abs_dest: str,
@@ -1993,7 +2013,7 @@ def _collect_upload_tasks(
     reuse_id: Optional[str] = None
     if _vault is not None:
         pre_existing = _vault_mod.find_all_by_logical(client, parent_id, _vault, local_dir.name)
-        pre_folders = [m for m in pre_existing if client.is_folder(m)]
+        pre_folders = [m for m in pre_existing if _is_reusable_remote_folder(client, m)]
         if pre_folders:
             reuse_id = str(pre_folders[0]["ID"])
             (_log_console or console).print(f"  [dim]mkdir[/dim] {local_dir.name} [dim](already exists, reusing)[/dim]")
@@ -2032,10 +2052,7 @@ def _collect_upload_tasks(
     #
     # When the folder pre-existed (folder_existed=True) mkdir raised before we
     # got a result, so we must use resolve_path_under to find the existing entry.
-    if _cat2_resolver is not None:
-        actual_parent_id = _cat2_resolver()
-    else:
-        actual_parent_id = parent_id
+    actual_parent_id = parent_id
 
     new_folder = None
     if reuse_id is not None:
@@ -2047,17 +2064,35 @@ def _collect_upload_tasks(
             new_folder = None
     # Try direct ID lookup first (works even when parent is a ghost)
     _mkdir_str = str(mkdir_result) if mkdir_result is not None else ""
-    if new_folder is None and not folder_existed and _mkdir_str.strip().isdigit():
-        try:
-            new_folder = client.get_item(_mkdir_str.strip())
-        except Exception:  # noqa: BLE001
-            new_folder = None  # fall through to resolve_path_under
+    # A freshly created folder may take a moment to appear in the parent
+    # listing (or in overlay lookups): poll with a bound before failing.
+    # Live transfers hit this; see the "delayed visibility" recovery tests.
+    # The Cat-2 promotion of the parent is re-resolved every round: polling a
+    # ghost parent's listing can never succeed (ghost listings are always
+    # empty), so the wait must observe the promotion, not just the clock.
+    # (When reusing a logical folder there is nothing new to wait for: the
+    # existing entry was already resolved above, so no resolve fallback runs
+    # with the fresh — never created — stored name.)
+    for _attempt in range(10 if reuse_id is None else 1):
+        if new_folder is None and not folder_existed and _mkdir_str.strip().isdigit():
+            try:
+                new_folder = client.get_item(_mkdir_str.strip())
+            except Exception:  # noqa: BLE001
+                new_folder = None  # fall through to resolve_path_under
 
-    # Fall back to listing the parent (works when parent is a real Cat=2 folder).
-    # Inside a vault this matches on the *stored* name so re-uploads resolve
-    # the same encrypted folder.
-    if new_folder is None:
-        new_folder = client.resolve_path_under(actual_parent_id, remote_dir_name)
+        # Fall back to listing the parent (works when parent is a real Cat=2 folder).
+        # Inside a vault this matches on the *stored* name so re-uploads resolve
+        # the same encrypted folder.
+        if new_folder is None and reuse_id is None:
+            try:
+                if _cat2_resolver is not None:
+                    actual_parent_id = _cat2_resolver()
+                new_folder = client.resolve_path_under(actual_parent_id, remote_dir_name)
+            except DegooAPIError:
+                new_folder = None
+        if new_folder is not None:
+            break
+        time.sleep(3)
 
     if new_folder is None:
         if folder_existed:
