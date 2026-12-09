@@ -7,6 +7,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Transparent per-folder encryption ("vaults")**: a configured Degoo remote
+  root (`[[vault]]` in `config.toml` + local 32-byte `key_file`) stores every
+  name and file content below it as AES-256-GCM (`cryptography` dependency),
+  while all commands keep using the original names. New `cligoo vault-keygen`
+  generates key files (mode 0600). Transparent: `upload`/`download` (single
+  and `-r`, verified-before-rename restores), `ls`/`tree`/`info`, path
+  resolution, `mkdir`, `cd`/completion, `rm`, same-vault `mv`/`cp`/`rename`.
+  Cross-boundary moves/copies are refused with a reason; `search` gains
+  `--vault-scan PATH` for logical-name scans plus an exclusion notice;
+  `feed`/`trash`/`shared` show decrypted names where possible. Foreign or
+  corrupt entries are shown untouched, never auto-migrated. JSON surfaces
+  logical `name` plus `stored_name`/`vault`. See `docs/VAULT_DESIGN.md`.
+- **75 vault tests** (`tests/test_vault.py`): name/content round-trips
+  (unicode, empty, binary, 3 MiB streamed), wrong-key/unknown-version/
+  traversal rejection, prefix-boundary matching, mocked upload/download
+  SHA-256 equality, logical skip-existing, boundary refusals, plus review
+  follow-ups (malformed config, root/ancestor guards, foreign ancestry,
+  unknown IDs, intermediate ambiguity, incomplete/corrupt/foreign walks,
+  ghost disambiguation, reservation, batch/placement collisions, verified
+  registration and dedup, delayed visibility, size caps, ciphertext sharing
+  by resolved ID, symlink-safe keygen, raw printable keys, link-based
+  publish races, strict `[[vault]]` list shape).
+
+### Fixed (review follow-ups)
+
+- Malformed TOML or bad `[[vault]]` shapes now fail closed (`ConfigError`;
+  `save_config` refuses to clobber unreadable configs) instead of silently
+  disabling vaults. World-readable key files warn once per process.
+- The interactive shell re-invokes itself (`sys.executable -m cligoo`, new
+  `cligoo.__main__`) instead of a `PATH` binary, and rebases relative
+  `--dest`/`--vault-scan` to the shell CWD.
+- Recursive uploads re-classify every level against the registry and refuse
+  outside→vault crossings; re-uploads reuse logical folders and skip existing
+  logical files. Single-file collisions are refused.
+- Vault roots decorate consistently by path and ID; root/ancestor
+  move/rename/delete is refused; foreign IDs surface as foreign, not
+  plaintext; ambiguous logical names fail closed; `mv` validates the new name
+  before moving and reports partial move/rename failures.
+- Recursive downloads enter vault context at root transitions, fetch all
+  pages, report incomplete walks as failures, stage on the destination
+  filesystem, reserve restore targets atomically, honor single-file
+  `--skip-existing`, keep corrupt downloads (even `--overwrite`) away from
+  existing files, and refuse symlink escapes. Overlay lookup decides
+  file-vs-folder; CDN downloads retry transient failures.
+- Upload storage-policy rejections are failures (only confirmed dedup
+  skips); vault uploads verify the registered entry at the exact ciphertext
+  size and enforce `FileSizeLimit` pre-upload.
+- `ls`/`tree` walks enter vaults below the start path; JSON `path` is the
+  logical path for vault entries; `trash -o json` decorates names; `search`
+  gains `--no-server` and propagates incomplete scans; vault `share` needs
+  `--allow-vault`; `vault-keygen` refuses symlinks.
+- Alternate install lists (`requirements.txt`, `setup.py`) now include
+  `cryptography>=41`.
+- One config snapshot per upload; the vault decision is verified against the
+  resolved parent ID (relative destinations classify and resolve together).
+  Undecidable ancestry (failed lookups, unresolvable roots) fails closed and
+  is never treated as plaintext. Intermediate path components must resolve
+  unambiguously; explicit IDs still repair reported duplicates.
+- Recursive restores refuse corrupt names, report foreign entries restored
+  raw, disambiguate ghost folders via overlay, claim restore targets without
+  pre-created files, and resolve `share`/`unshare` paths to IDs (vault
+  `share` by ID also honors `--allow-vault`).
+- Upload registration requires matching name, parent, size and download URL
+  with bounded retries; confirmed duplicates re-verify before skipping;
+  one batch cannot claim the same logical target twice; all-skipped runs
+  report their skip counts. Raw downloads stream to temp files and publish
+  atomically with CDN retry cleanup.
+- `vault-keygen` uses exclusive creation (and temp+rename for `--force`),
+  rejects symlinks, and 32 printable bytes count as a raw key. Strict config
+  reads distinguish unreadable files from absent ones.
+- Verified restores publish via hard link (atomic, cross-process safe;
+  `--overwrite` keeps last-wins replace). `[[vault]]` strictly requires a
+  list of tables — a bare `[vault]` table is a config error.
+- Live-transfer hardening (verified against real Degoo): suffix-less GCS keys
+  use the server's `unknown` ext (suffix-less names were rejected with HTTP
+  403); mkdir recovery re-resolves the Cat-2 parent every round with a longer
+  bound for ghost-promotion lag; ghost placeholders are reused via overlay
+  confirmation; registration polling covers multi-minute URL propagation and
+  names the pending state explicitly.
+
 ## [0.1.1] — 2026-03-15
 
 ### Added

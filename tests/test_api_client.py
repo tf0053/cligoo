@@ -159,6 +159,46 @@ def test_gcs_upload_succeeds_first_attempt(tmp_path):
     assert call_count == 1
 
 
+def test_gcs_key_uses_unknown_ext_for_suffixless_names(tmp_path):
+    """Suffix-less names must use the server's "unknown" ext in the GCS key.
+
+    Verified live: getBucketWriteAuth4 issues a policy requiring $key to
+    start with "<prefix>unknown/<checksum>" for a suffix-less FileName, so
+    sending "<prefix>bin/<checksum>.bin" is rejected with HTTP 403.  This
+    bit both suffix-less vault (c1_…) names and plain extension-less files.
+    """
+    fp = tmp_path / "c1_opaque"
+    fp.write_bytes(b"\x00" * 8)
+
+    fake_auth_data = {
+        "BaseURL": "https://storage.googleapis.com/bucket",
+        "KeyPrefix": "prefix/",
+        "PolicyBase64": "policy",
+        "Signature": "sig",
+        "AccessKey": {"Key": "GoogleAccessId", "Value": "svc@project.iam"},
+        "ACL": None,
+        "AdditionalBody": [],
+    }
+    gql_data_auth = {"getBucketWriteAuth4": [{"AuthData": fake_auth_data, "Error": None}]}
+    gql_data_register = {"setUploadFile3": "file-id-123"}
+    sent: dict = {}
+
+    def fake_post(url, *, data=None, files=None, timeout=None):
+        sent.update(data)
+        return _make_gcs_response(200)
+
+    with (
+        patch("cligoo.api.get_token", return_value="tok"),
+        patch.object(DegooClient, "_gql", side_effect=[gql_data_auth, gql_data_register]),
+        patch("cligoo.api.httpx.post", side_effect=fake_post),
+        patch("cligoo.api.time.sleep"),
+    ):
+        DegooClient(token="tok").upload(fp, "42", name="c1_opaque")
+
+    assert sent["key"].startswith("prefix/unknown/"), sent["key"]
+    assert sent["key"].endswith(".unknown"), sent["key"]
+
+
 def test_gcs_upload_retries_on_network_error_then_succeeds(tmp_path):
     """Network error on attempt 1, success on attempt 2."""
     effects = [

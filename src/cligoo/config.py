@@ -24,8 +24,13 @@ Sections
     compact_json : bool — compact vs pretty-printed JSON output (default false)
 
 [advanced]
-    standalone_nav : bool — Enable ``cd`` and ``pwd`` as standalone commands (default false).
-                            By default these only work inside ``cligoo shell``.
+    standalone_nav : bool — Enable ``cd`` and ``pwd`` as standalone commands (default False).
+                             By default these only work inside ``cligoo shell``.
+
+[[vault]] (repeatable, TOML only — never in legacy JSON)
+    remote   : str — Absolute Degoo path of the encrypted root (e.g. "/Web/Backups/private").
+                     The root folder itself stays plaintext; its children are converted.
+    key_file : str — Path to a 32-byte master key file (raw, base64 or hex text).
 """
 
 from __future__ import annotations
@@ -38,6 +43,17 @@ from typing import Any, Optional
 CONFIG_DIR = Path.home() / ".config" / "cligoo"
 TOML_FILE = CONFIG_DIR / "config.toml"  # primary — read + write
 CONFIG_FILE = CONFIG_DIR / "config.json"  # legacy — read-only fallback
+
+
+class ConfigError(Exception):
+    """The configuration file exists but cannot be used (parse error or bad shape).
+
+    Raised only on the strict path (vault entries, config saves).  Treating
+    "unreadable config" as "no vaults configured" would silently downgrade
+    encrypted destinations to plaintext uploads, so vault handling refuses
+    to run instead.
+    """
+
 
 # ── flat key → (toml_section, toml_key) ──────────────────────────────────────
 _FLAT_TO_TOML: dict[str, tuple[str, str]] = {
@@ -72,34 +88,66 @@ def _toml_lib():
             return None
 
 
-def _load_structured() -> dict[str, Any]:
+def _load_structured(*, strict: bool = False) -> dict[str, Any]:
     """Load configuration from disk as a nested dict.
 
     Tries TOML_FILE first; falls back to CONFIG_FILE (legacy flat JSON).
     Returns a nested dict with ``api``, ``session``, ``output`` sub-dicts,
     each guaranteed to exist even if empty.
+
+    When *strict* is True, an existing-but-unreadable TOML file (or a
+    missing TOML parser) raises :class:`ConfigError` instead of silently
+    falling back.  The non-strict legacy path is preserved for unrelated
+    readers; vault handling and config saves always use the strict path.
+
+    Strict reads never use ``Path.exists()`` as an absence test: on some
+    platforms it returns False for permission errors or dangling symlinks,
+    which would again disguise an unreadable config as "not configured".
     """
-    if TOML_FILE.exists():
+    try:
+        raw_toml = TOML_FILE.read_bytes()
+    except FileNotFoundError:
+        raw_toml = None
+    except OSError as e:
+        if strict:
+            raise ConfigError(f"Cannot read {TOML_FILE}: {e}") from e
+        raw_toml = None
+    if raw_toml is not None:
         lib = _toml_lib()
-        if lib is not None:
+        if lib is None:
+            if strict:
+                raise ConfigError(f"Cannot parse {TOML_FILE}: no TOML parser available")
+        else:
             try:
-                data = lib.loads(TOML_FILE.read_text(encoding="utf-8"))
+                data = lib.loads(raw_toml.decode("utf-8"))
                 data.setdefault("api", {})
                 data.setdefault("session", {})
                 data.setdefault("output", {})
                 data.setdefault("advanced", {})
                 return data
-            except Exception:
-                pass
+            except ConfigError:
+                raise
+            except Exception as e:
+                if strict:
+                    raise ConfigError(f"Cannot parse {TOML_FILE}: {e}") from e
 
-    if CONFIG_FILE.exists():
+    try:
+        raw_json = CONFIG_FILE.read_bytes()
+    except FileNotFoundError:
+        raw_json = None
+    except OSError as e:
+        if strict:
+            raise ConfigError(f"Cannot read {CONFIG_FILE}: {e}") from e
+        raw_json = None
+    if raw_json is not None:
         try:
             import json
 
-            flat = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            flat = json.loads(raw_json.decode("utf-8"))
             return _flat_to_structured(flat)
-        except Exception:
-            pass
+        except Exception as e:
+            if strict:
+                raise ConfigError(f"Cannot parse {CONFIG_FILE}: {e}") from e
 
     return {"api": {}, "session": {}, "output": {}, "advanced": {}}
 
@@ -138,7 +186,8 @@ def save_config(updates: dict[str, Any]) -> None:
     except ImportError:
         raise RuntimeError("The 'tomli-w' package is required to save configuration.\n  pip install tomli-w")
 
-    current = _load_structured()
+    # Strict: never clobber an unreadable config file with defaults.
+    current = _load_structured(strict=True)
 
     for flat_key, value in updates.items():
         if flat_key not in _FLAT_TO_TOML:
@@ -261,6 +310,30 @@ def get_upload_retries() -> int:
         return max(0, int(value))
     except (TypeError, ValueError):
         return 5
+
+
+def get_vault_entries() -> list[dict]:
+    """Return the raw ``[[vault]]`` entries from config.toml (``[]`` when unconfigured).
+
+    Each entry is a dict with ``remote`` and ``key_file`` keys.  Validation
+    (nesting, key loading) happens in :mod:`cligoo.vault`.  Only a list of
+    tables is accepted — a bare ``[vault]`` table is a likely user mistake
+    and must not be silently treated as one vault.
+
+    Raises :class:`ConfigError` when the config file is unreadable or the
+    ``vault`` value has the wrong shape — a misconfigured vault must never
+    be mistaken for "no vaults configured".
+    """
+    data = _load_structured(strict=True)
+    if "vault" not in data:
+        return []
+    entries = data["vault"]
+    if not isinstance(entries, list):
+        raise ConfigError(f"Invalid 'vault' section in {TOML_FILE}: expected a list of [[vault]] tables")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ConfigError(f"Invalid 'vault' entry in {TOML_FILE}: expected a table, got {entry!r}")
+    return entries
 
 
 def get_standalone_nav_enabled() -> bool:
