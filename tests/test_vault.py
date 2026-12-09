@@ -1057,7 +1057,11 @@ def test_upload_registration_mismatch_fails(tmp_path):
     mock.get_item.side_effect = lambda i: {"ID": str(i), "Size": "1"}
     local = tmp_path / "report.csv"
     local.write_bytes(b"0123456789")
-    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 1, result.output
     assert "not retrievable" in result.output and "size is 1, expected 42" in result.output
@@ -1416,7 +1420,11 @@ def test_dedup_verified_skip_and_mismatch(tmp_path):
     mock.resolve_path_under = resolved_entry
     local = tmp_path / "same.txt"
     local.write_bytes(b"0123456789")
-    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 0, result.output
     assert "skipped" in result.output.lower()
@@ -1428,7 +1436,11 @@ def test_dedup_verified_skip_and_mismatch(tmp_path):
         return entry
 
     mock.resolve_path_under = bad_entry
-    with patch("cligoo.cli._client", return_value=mock), _patch_vault_registry(VaultRegistry([vault])):
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 1, result.output
     assert "not retrievable" in result.output

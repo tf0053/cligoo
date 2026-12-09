@@ -1837,8 +1837,8 @@ def _verify_stored_registration(
     expected_size: int,
     upload_result: object,
     *,
-    attempts: int = 5,
-    delay: float = 1.0,
+    attempts: int = 10,
+    delay: float = 3.0,
 ) -> None:
     """Confirm the ciphertext is registered *retrievably*.
 
@@ -1926,9 +1926,9 @@ def _upload_one_vault(
             # A confirmed duplicate still has to be the *same* retrievable
             # object: verify the existing entry before counting the skip.
             # There is no fresh upload result here, so the existing entry is
-            # resolved by stored name (a single immediate check — the object
-            # already existed before this run).
-            _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, None, attempts=1, delay=0)
+            # resolved by stored name (a short bounded check — the object
+            # pre-existed, but its URL may still be propagating).
+            _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, None, attempts=3, delay=2.0)
             raise
         _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, result)
     finally:
