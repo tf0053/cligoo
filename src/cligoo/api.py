@@ -598,7 +598,12 @@ class DegooClient:
         form_data["signature"] = auth_data["Signature"]
         # GCS key format (required by the policy): {KeyPrefix}{ext}/{checksum}.{ext}
         # e.g. "ADfzPh/6tnxDg/pdf/ChQVgjMd4f9UAnRnJNB8-dCTOpsPLBAA.pdf"
-        ext = Path(filename).suffix.lstrip(".").lower() or "bin"
+        # A filename without a suffix maps to ext "unknown" server-side: the
+        # issued policy requires $key to start with ".../unknown/<checksum>",
+        # so sending ".../bin/..." is rejected with HTTP 403 (verified live;
+        # this bit suffix-less vault names as well as plain extension-less
+        # files).  Only the prefix is policy-checked; the tail mirrors it.
+        ext = Path(filename).suffix.lstrip(".").lower() or "unknown"
         form_data["key"] = f"{key_prefix}{ext}/{checksum}.{ext}"
         form_data["Content-Type"] = content_type
         if auth_data.get("ACL"):
@@ -750,18 +755,50 @@ class DegooClient:
         if not overwrite:
             dest = self._unique_local_path(dest)
 
-        with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length", 0))
-            downloaded = 0
-            with open(dest, "wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=65536):
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_callback:
-                        progress_callback(downloaded, total)
+        # Retry transient CDN failures (network drops, 5xx).  4xx responses
+        # fail immediately.  Every attempt streams into a temp file on the
+        # destination filesystem and only a fully received body is published
+        # with an atomic rename — a failed run (all attempts exhausted) never
+        # leaves a partial file behind, and with overwrite=True the previous
+        # file is only replaced on success.
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            if attempt > 0:
+                time.sleep(min(2 ** (attempt - 1), 10))
+            try:
+                import os as _os
+                import tempfile as _tempfile
 
-        return dest
+                fd, tmp_name = _tempfile.mkstemp(dir=str(dest.parent), prefix=".cligoo-dl-", suffix=".part")
+                _os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    with httpx.stream("GET", url, follow_redirects=True, timeout=600) as resp:
+                        if resp.status_code >= 500:
+                            last_exc = DegooAPIError(f"Download failed (HTTP {resp.status_code})")
+                            continue
+                        resp.raise_for_status()
+                        total = int(resp.headers.get("content-length", 0))
+                        downloaded = 0
+                        with open(tmp_path, "wb") as f:
+                            for chunk in resp.iter_bytes(chunk_size=65536):
+                                f.write(chunk)
+                                downloaded += len(chunk)
+                                if progress_callback:
+                                    progress_callback(downloaded, total)
+                    tmp_path.replace(dest)
+                finally:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return dest
+            except httpx.RequestError as exc:
+                last_exc = exc
+                continue
+            except httpx.HTTPStatusError as exc:
+                raise DegooAPIError(f"Download failed (HTTP {exc.response.status_code}): {exc}") from exc
+        raise DegooAPIError(f"Download failed after 3 attempts: {last_exc}") from last_exc
 
     # ═══════════════════════════════════════════════════════════════════════
     # Utilities

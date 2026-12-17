@@ -63,3 +63,16 @@ compact_json = false
 # directory surprises across sessions.  Set to true only if you understand
 # that the working directory persists between invocations.
 # standalone_nav = false
+
+# Transparent per-folder encryption ("vaults").  Repeatable: add one
+# [[vault]] section per encrypted root.  The remote root itself stays a
+# plaintext entry point; every name and file content below it is stored
+# AES-256-GCM encrypted, while commands keep using the original names.
+# See docs/VAULT_DESIGN.md for the full scheme and command coverage.
+#
+# [[vault]]
+# remote = "/Web/Backups/private"
+# key_file = "~/.config/cligoo/keys/private.key"
+#
+# Generate a key with: cligoo vault-keygen --out ~/.config/cligoo/keys/private.key
+# Back the key file up separately — losing it makes the vault unrecoverable.

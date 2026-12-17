@@ -28,6 +28,7 @@ classifiers = [
     "Topic :: Utilities",
 ]
 dependencies = [
+    "cryptography>=41",
     "httpx>=0.25",
     "rich>=13.0",
     "click>=8.0",

@@ -236,27 +236,27 @@ def test_upload_exclude_pattern_skips_matching_files(tmp_path):
 # ── 9. Storage-rejected file (HTTP 4xx) → skipped, exit 0 ────────────────────
 
 
-def test_upload_storage_rejected_counted_as_skipped(tmp_path):
-    """.DS_Store-style rejections show as 'skipped' and exit 0."""
+def test_upload_storage_rejected_is_a_failure(tmp_path):
+    """Storage policy rejections fail the upload; only confirmed dedup skips."""
     f = tmp_path / ".DS_Store"
     f.write_bytes(b"\x00" * 10)
     mock = _mock_client()
     mock.upload.side_effect = DegooAPIError("Upload to storage failed (HTTP 400): AccessDenied")
     with _patch_client(mock), _cwd_patch(tmp_path):
         result = _runner().invoke(main, ["upload", str(f)])
-    assert result.exit_code == 0, result.output
-    assert "skipped" in result.output
+    assert result.exit_code == 1, result.output
+    assert "failed" in result.output.lower()
 
 
-def test_upload_storage_rejected_403_counted_as_skipped(tmp_path):
+def test_upload_storage_rejected_403_is_a_failure(tmp_path):
     f = tmp_path / "restricted.bin"
     f.write_bytes(b"\x01")
     mock = _mock_client()
     mock.upload.side_effect = DegooAPIError("Upload to storage failed (HTTP 403): PolicyConditionFailed")
     with _patch_client(mock), _cwd_patch(tmp_path):
         result = _runner().invoke(main, ["upload", str(f)])
-    assert result.exit_code == 0, result.output
-    assert "skipped" in result.output
+    assert result.exit_code == 1, result.output
+    assert "failed" in result.output.lower()
 
 
 # ── 10. Dedup: file already in folder → skipped ───────────────────────────────
@@ -629,10 +629,21 @@ def test_download_numbered_copy_no_conflict(tmp_path):
 
 
 def test_download_cat6_no_url_requires_r(tmp_path):
-    """Category=6 items without a URL are treated as folders; -r required."""
+    """Category=6 items without a URL are treated as folders; -r required.
+
+    The listing URL is often absent, so a fresh overlay lookup decides: no URL
+    there either means a real folder placeholder.
+    """
     mock = _mock_client()
     # Degoo API returns Cat=6 (Document) with no URL for some folder types
     mock.resolve_path.return_value = {
+        "ID": "111",
+        "Name": "Backup",
+        "Category": 6,
+        "Size": "0",
+        "URL": "",
+    }
+    mock.get_item.return_value = {
         "ID": "111",
         "Name": "Backup",
         "Category": 6,
@@ -652,12 +663,37 @@ def test_download_cat6_no_url_recursive_lists_children(tmp_path):
     folder = {"ID": "111", "Name": "Backup", "Category": 6, "Size": "0", "URL": ""}
     child = {"ID": "998", "Name": "db.sql", "Category": 6, "Size": "5000", "URL": "https://cdn/db"}
     mock.resolve_path.return_value = folder
+    mock.get_item.return_value = folder
     mock.list_dir.return_value = [child]
     mock.download.return_value = tmp_path / "Backup" / "db.sql"
     with _patch_client(mock):
         result = _runner().invoke(main, ["download", "/Web/Backup", "--dest", str(tmp_path), "-r"])
     assert result.exit_code == 0, result.output
     mock.list_dir.assert_called()
+    mock.download.assert_called_once()
+
+
+def test_download_cat6_no_listing_url_but_overlay_url_is_file(tmp_path):
+    """A listing without URL is a file when the overlay lookup has a URL."""
+    mock = _mock_client()
+    mock.resolve_path.return_value = {
+        "ID": "999",
+        "Name": "photo.jpg",
+        "Category": 6,
+        "Size": "100",
+        "URL": "",
+    }
+    mock.get_item.return_value = {
+        "ID": "999",
+        "Name": "photo.jpg",
+        "Category": 6,
+        "Size": "100",
+        "URL": "https://cdn.example.com/photo.jpg",
+    }
+    mock.download.return_value = tmp_path / "photo.jpg"
+    with _patch_client(mock):
+        result = _runner().invoke(main, ["download", "/Web/photo.jpg", "--dest", str(tmp_path)])
+    assert result.exit_code == 0, result.output
     mock.download.assert_called_once()
 
 

@@ -22,6 +22,7 @@ A command-line interface for [Degoo](https://degoo.com) cloud storage, built on 
   - [Uploading files and folders](#uploading-files-and-folders)
   - [Downloading files and folders](#downloading-files-and-folders)
   - [Organising files](#organising-files)
+  - [Transparent encryption (vaults)](#transparent-encryption-vaults)
   - [Using the interactive shell](#using-the-interactive-shell)
 - [Authentication](#authentication)
   - [Email/password accounts](#emailpassword-accounts)
@@ -235,6 +236,28 @@ cligoo rm -r /Web/OldProject
 
 ---
 
+### Transparent encryption (vaults)
+
+Map a Degoo folder to a local master key and every name + content below it is
+stored AES-256-GCM encrypted, while commands keep using the original names.
+
+```bash
+cligoo vault-keygen --out ~/.config/cligoo/keys/private.key
+# Add to ~/.config/cligoo/config.toml:
+# [[vault]]
+# remote = "/Web/Backups/private"
+# key_file = "~/.config/cligoo/keys/private.key"
+
+cligoo upload ./data -t /Web/Backups/private -r   # stored encrypted
+cligoo ls /Web/Backups/private                    # shown decrypted
+cligoo download /Web/Backups/private/data -t ./restore -r
+```
+
+> Back the key file up separately — losing it makes the vault unrecoverable.
+> Full scheme and command coverage: [`docs/VAULT_DESIGN.md`](docs/VAULT_DESIGN.md).
+
+---
+
 ### Using the interactive shell
 
 The shell is the most efficient way to work with multiple files in one session.
@@ -421,6 +444,7 @@ src/cligoo/
 | Document | Description |
 | --- | --- |
 | [`docs/CLI_USAGE.md`](docs/CLI_USAGE.md) | Full command reference, flag descriptions, config schema, and shell usage |
+| [`docs/VAULT_DESIGN.md`](docs/VAULT_DESIGN.md) | Transparent-encryption scheme, namespace rules, and command coverage |
 | [`docs/API_INTERNALS.md`](docs/API_INTERNALS.md) | GraphQL schema, authentication flow, client internals, and implementation pitfalls |
 | [`docs/TESTING.md`](docs/TESTING.md) | Test suite overview, how to run tests, and guide for adding new tests |
 | [`docs/PLAYWRIGHT_COMPARISON.md`](docs/PLAYWRIGHT_COMPARISON.md) | Comparison of Playwright browser-login approaches and trade-offs |

@@ -38,6 +38,8 @@
 - [Feed](#feed)
   - [`cligoo feed`](#cligoo-feed)
   - [`cligoo feed --watch`](#cligoo-feed---watch)
+- [Transparent Encryption](#transparent-encryption-vaults)
+  - [`cligoo vault-keygen`](#cligoo-vault-keygen)
 - [Configuration](#configuration)
   - [`cligoo config`](#cligoo-config)
   - [Storage locations](#storage-locations)
@@ -226,12 +228,19 @@ Search for items by name across the whole account.
 cligoo search "vacation photos"
 cligoo search "report.pdf" -n 10
 cligoo search GoPro --output json
+cligoo search "report" --vault-scan /Web/Backups/private   # scan decrypted names in a vault
 ```
 
 | Flag | Description |
 | --- | --- |
 | `-n N`, `--limit N` | Maximum results to return |
+| `--vault-scan PATH` | Also scan decrypted (logical) names under vault PATH client-side |
+| `--no-server` | Skip the server search (requires `--vault-scan`; never sends the term to Degoo) |
 | `-o`, `--output` | Output format: `table` (default) or `json` |
+
+> Server search cannot match encrypted names. When vaults are configured a
+> notice is shown; use `--vault-scan PATH` for a recursive logical-name scan.
+> An incomplete local scan is reported as a failure, not an empty result.
 
 ### `cligoo cd [PATH]`
 
@@ -585,7 +594,12 @@ Share an item. Optionally specify one or more usernames to share with directly.
 ```bash
 cligoo share /Web/report.pdf
 cligoo share 123456789 alice bob
+cligoo share /Web/Backups/private/report.csv --allow-vault   # ciphertext sharing, explicit
 ```
+
+> Sharing a vault item only grants access to the encrypted bytes — recipients
+> without the vault key cannot read it. Refused without `--allow-vault`.
+> `unshare` is always allowed.
 
 ### `cligoo unshare <PATH|ID>`
 
@@ -664,6 +678,70 @@ to **stderr** so they do not interfere with stdout pipelines.
 
 ---
 
+## Transparent Encryption (Vaults)
+
+A vault maps one configured Degoo remote root to a local master key. Below
+that root every file/folder name and every file content is stored
+AES-256-GCM encrypted, while all commands keep using the original (logical)
+names — no separate encrypt/decrypt step. See `docs/VAULT_DESIGN.md` for the
+wire format and design notes.
+
+```bash
+# 1. Generate a master key (0600) and back it up separately
+cligoo vault-keygen --out ~/.config/cligoo/keys/private.key
+
+# 2. Register the vault in ~/.config/cligoo/config.toml
+# [[vault]]
+# remote = "/Web/Backups/private"
+# key_file = "~/.config/cligoo/keys/private.key"
+
+# 3. Create the (plaintext) entry-point root, then use it transparently
+cligoo mkdir /Web/Backups/private
+cligoo upload ./data -t /Web/Backups/private -r
+cligoo ls /Web/Backups/private/data
+cligoo download /Web/Backups/private/data/report.csv -t ./restore
+```
+
+Transparent commands: `upload`, `download` (single + `-r`), `ls`, `tree`,
+`info`, `mkdir`, `cd`/`pwd`/completion, `rm`, and same-vault `mv`/`cp`/`rename`.
+`search` needs `--vault-scan PATH` to match encrypted names (`--no-server` for
+a local-only scan). Moves/copies across a vault boundary are refused
+(re-encrypt via download + upload); vault roots and their ancestors cannot be
+moved, renamed or deleted while configured, and reserved vault paths cannot be
+populated from outside. Re-uploads reuse existing logical folders and skip
+existing logical files instead of duplicating; colliding or ambiguous logical
+names are refused before any write (an explicit numeric ID still repairs a
+reported duplicate). Uploads resolve the destination once, verify the
+registered entry (name, parent, size, download URL) with bounded retries, and
+check the account `FileSizeLimit` before staging. Downloads verify every
+transfer before publishing, stage on the destination filesystem, and refuse
+corrupt names, symlink escapes, and unusable destinations; foreign entries are
+restored byte-identical under raw names and reported as such, never decrypted.
+`feed`/`trash`/`shared` show decrypted names where possible (context-free
+guesses are marked, never trusted as membership proof). `share`/`unshare`
+resolve paths to IDs first; vault `share` needs `--allow-vault` (ciphertext
+sharing).
+
+JSON keeps `name` logical and adds `stored_name` + `vault`; `size_bytes` is
+always stored (encrypted, +32 B) bytes.
+
+### `cligoo vault-keygen`
+
+Generate a 32-byte master key file (mode `0600`).
+
+```bash
+cligoo vault-keygen --out ~/.config/cligoo/keys/private.key
+cligoo vault-keygen --out ./k.key --force --output json
+```
+
+| Flag | Description |
+| --- | --- |
+| `--out PATH` | Where to write the key (default `~/.config/cligoo/keys/vault.key`) |
+| `--force` | Overwrite an existing key file (the old key is lost) |
+| `-o`, `--output` | Output format: `table` (default) or `json` |
+
+---
+
 ## Configuration
 
 ### `cligoo config`
@@ -732,7 +810,15 @@ compact_json = false                          # true = single-line JSON; false =
 
 [advanced]
 standalone_nav = false                        # Allow cd/pwd outside the shell (disabled by default)
+
+[[vault]]                                     # Repeatable: one section per encrypted root
+remote   = "/Web/Backups/private"             # Absolute Degoo path of the encrypted root
+key_file = "~/.config/cligoo/keys/private.key"  # 32-byte master key (raw/base64/hex); never uploaded
 ```
+
+> Vault keys live outside `config.toml` — generate one with
+> `cligoo vault-keygen --out ~/.config/cligoo/keys/private.key` and back it
+> up separately. See [Transparent Encryption](#transparent-encryption-vaults).
 
 #### Key reference
 
