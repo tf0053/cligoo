@@ -69,9 +69,12 @@ go over the wire. No separate pre/post command is required.
   never published (the restore fails naming them); foreign entries are
   restored byte-identical under raw names and reported as such. Uploads
   verify that the registered entry has the expected stored name, parent,
-  non-folder type, exact ciphertext size and a download URL, with bounded
-  retries; failures and storage-policy rejections are errors, never silent
-  skips, and confirmed duplicates are re-verified before counting a skip.
+  non-folder type and exact ciphertext size, with bounded retries; a missing
+  or mismatched registration and storage-policy rejections are errors, never
+  silent skips, and confirmed duplicates are re-verified before counting a
+  skip. The download URL is *not* part of that requirement: the bytes were
+  already received when the signed-URL upload succeeded, so a URL that has
+  not propagated yet is reported as a warning, not a failed upload.
 - Item identity comes from the Degoo ID plus logical-name resolution, decided
   once per command from a single config snapshot. Ancestry that cannot be
   decided (unresolvable roots, failed lookups) is *unknown*, never plaintext:

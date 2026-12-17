@@ -1839,61 +1839,121 @@ def _verify_stored_registration(
     *,
     attempts: int = 24,
     delay: float = 5.0,
-) -> None:
-    """Confirm the ciphertext is registered *retrievably*.
+    url_attempts: int = 12,
+    url_delay: float = 5.0,
+) -> bool:
+    """Confirm the ciphertext is *registered*; report whether it is retrievable yet.
 
-    A bare ``"OK"`` (or missing ID) from the API is not evidence of a
-    recoverable object: re-resolve the entry and require the expected stored
-    name, parent, non-folder type, exact ciphertext size *and* a download URL
-    from the overlay — the raw downloader cannot fetch anything without one.
-    Registration can lag behind the metadata commit (live transfers needed
-    minutes before the overlay exposed a download URL), so the check is
-    retried with bounded polling.  Anything else is a hard failure, never a
-    skip.  When the entry is registered at the right size but the URL is
-    still pending, the error says so explicitly: the data is stored and a
-    later download (or a remove + re-upload) converges.
+    Receipt of the bytes is already established when the signed-URL POST to
+    the storage backend succeeded and ``setUploadFile3`` accepted the
+    registration.  What the API can still lag on is the *publication* of the
+    download URL for the freshly registered entry, so the two concerns are
+    separated here:
+
+    - **Registration** (hard requirement): an entry exists under the target
+      parent with the exact stored name, the exact ciphertext size and a
+      non-folder type.  A mismatch is a failure — the upload did not land
+      where it was supposed to.
+    - **Retrievability** (soft): the download URL is exposed by the overlay
+      once the object is published.  The URL is polled for a bounded time and
+      a still-pending URL is *not* an error: the data is stored and a later
+      download converges.  The caller is told via the return value.
+
+    Two details of the Degoo API make this non-trivial:
+
+    - ``setUploadFile3`` answers with a boolean ``True``, not a file ID, so
+      the ID has to be recovered from the parent listing.
+    - The parent *listing* never carries a download URL (``URL`` is always
+      empty there), so the URL check must use the overlay of the resolved
+      entry's own ID.
+
+    Returns ``True`` when the entry is already retrievable, ``False`` when it
+    is registered but its URL has not propagated yet.
     """
     file_id: Optional[str] = None
-    if isinstance(upload_result, str) and upload_result and upload_result != "OK":
+    if isinstance(upload_result, str) and upload_result not in ("OK", "True"):
         file_id = upload_result
     last_detail = f"returned {upload_result!r}"
+
+    # ── Phase 1: the registration itself ───────────────────────────────────
+    # Two distinct outcomes:
+    # - the entry is *absent*: registration may still be propagating → poll
+    # - the entry is *present but wrong* (name/parent/size/type): a decisive
+    #   contradiction that polling cannot fix → fail immediately
+    entry: Optional[dict] = None
+    mismatch: Optional[str] = None
     for attempt in range(max(1, attempts)):
-        item: Optional[dict] = None
+        entry = None
         if file_id is not None:
             try:
-                item = client.get_item(file_id)
+                entry = client.get_item(file_id)
             except DegooAPIError as e:
                 last_detail = f"overlay lookup failed: {e}"
-                item = None
-        if item is None:
-            item = client.resolve_path_under(str(parent_id), stored_name)
-        if item is not None:
+                entry = None
+        if entry is None:
+            # Not resolvable by ID (yet): find the entry by its stored name.
+            try:
+                entry = client.resolve_path_under(str(parent_id), stored_name)
+            except DegooAPIError as e:
+                last_detail = f"listing lookup failed: {e}"
+                entry = None
+        if entry is not None:
             problems: list[str] = []
-            if str(item.get("Name", "")) != stored_name:
-                problems.append(f"name is {item.get('Name')!r}")
-            if str(item.get("ParentID", "")) != str(parent_id):
-                problems.append(f"parent is {item.get('ParentID')!r}")
-            if item.get("Category", 0) in FOLDER_CATEGORIES:
+            if str(entry.get("Name", "")) != stored_name:
+                problems.append(f"name is {entry.get('Name')!r}")
+            if str(entry.get("ParentID", "")) != str(parent_id):
+                problems.append(f"parent is {entry.get('ParentID')!r}")
+            if entry.get("Category", 0) in FOLDER_CATEGORIES:
                 problems.append("entry is a folder, not the uploaded file")
             try:
-                actual_size = int(item.get("Size", item.get("DataSize")))  # type: ignore[arg-type]
+                actual_size = int(entry.get("Size", entry.get("DataSize")))  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 problems.append("entry has no readable size")
             else:
                 if actual_size != expected_size:
                     problems.append(f"size is {actual_size}, expected {expected_size}")
-            if not item.get("URL"):
-                problems.append("entry has no download URL yet (registration pending)")
             if not problems:
-                return
-            last_detail = "; ".join(problems)
+                break
+            # The entry exists but does not match what was uploaded: waiting
+            # cannot change that, so fail now instead of polling for minutes.
+            mismatch = "; ".join(problems)
+            last_detail = mismatch
+            break
         if attempt < max(1, attempts) - 1:
             time.sleep(delay)
-    raise RuntimeError(
-        f"Upload of {stored_name} is not retrievable ({last_detail}). "
-        "If the entry is registered at the right size, its URL may still be "
-        "propagating — retry the download later, or remove the entry and re-upload."
-    )
+
+    if entry is None:
+        raise RuntimeError(
+            f"Upload of {stored_name} was not registered ({last_detail}). "
+            "The entry was not found under the target folder — remove any stale "
+            "copy and re-upload."
+        )
+    if mismatch:
+        raise RuntimeError(
+            f"Upload of {stored_name} was not registered ({mismatch}). "
+            "A different entry occupies the target name — remove it and re-upload."
+        )
+
+    # ── Phase 2: retrievability (soft) ─────────────────────────────────────
+    # The listing never exposes the download URL — the overlay of the entry's
+    # own ID is the only place that has it.
+    entry_id = entry.get("ID")
+    for attempt in range(max(1, url_attempts)):
+        if entry.get("URL"):
+            return True
+        if not entry_id:
+            break
+        try:
+            overlay = client.get_item(str(entry_id))
+        except DegooAPIError:
+            overlay = None
+        if overlay is not None:
+            entry = overlay
+            if overlay.get("URL"):
+                return True
+        if attempt < max(1, url_attempts) - 1:
+            time.sleep(url_delay)
+    return False
 
 
 def _upload_one_vault(
@@ -1905,13 +1965,17 @@ def _upload_one_vault(
     progress: Any,
     staging: Path,
     overall_advance: Optional[Any] = None,
-) -> None:
+) -> Optional[str]:
     """Encrypt *filepath* to staging and upload the ciphertext as *stored_name*.
 
     The plaintext name is shown in progress; only encrypted bytes and the
     stored name go over the wire (checksum/size/MIME all describe the
     ciphertext).  The staging file is always removed.  The registered entry
-    is verified readable at the exact ciphertext size before success.
+    is verified at the exact ciphertext size before success.
+
+    Returns ``None`` on success, or a warning string when the entry is
+    registered but its download URL has not propagated yet (the data is
+    stored; a later download converges).
     """
     import secrets as _secrets
 
@@ -1931,14 +1995,30 @@ def _upload_one_vault(
                 display_name=filepath.name,
             )
         except DegooAlreadyExistsError:
-            # A confirmed duplicate still has to be the *same* retrievable
-            # object: verify the existing entry before counting the skip.
-            # There is no fresh upload result here, so the existing entry is
-            # resolved by stored name (a short bounded check — the object
-            # pre-existed, but its URL may still be propagating).
-            _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, None, attempts=3, delay=2.0)
+            # A confirmed duplicate still has to be the *same* object: verify
+            # the existing entry before counting the skip.  There is no fresh
+            # upload result here, so the existing entry is resolved by stored
+            # name (a short bounded check — the object pre-existed, but its
+            # URL may still be propagating).
+            _verify_stored_registration(
+                client,
+                parent_id,
+                stored_name,
+                tmp.stat().st_size,
+                None,
+                attempts=3,
+                delay=2.0,
+                url_attempts=3,
+                url_delay=2.0,
+            )
             raise
-        _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, result)
+        retrievable = _verify_stored_registration(client, parent_id, stored_name, tmp.stat().st_size, result)
+        if not retrievable:
+            return (
+                f"{filepath.name}: uploaded and registered, but the download URL is still "
+                "propagating — the file is stored and downloadable in a few minutes."
+            )
+        return None
     finally:
         try:
             tmp.unlink(missing_ok=True)
@@ -2347,6 +2427,7 @@ def upload(
     ok = failed = 0
     skipped = pre_skipped
     errors: list[str] = []
+    warnings: list[str] = []
 
     if vault_dest is not None:
         _enforce_vault_size_cap(client, vault_dest, all_tasks)
@@ -2364,11 +2445,11 @@ def upload(
             def _advance_overall(delta: int) -> None:
                 progress.advance(overall, delta)
 
-            def _do_upload(args: tuple[Path, str, Optional[str]]) -> None:
+            def _do_upload(args: tuple[Path, str, Optional[str]]) -> Optional[str]:
                 fp, pid, fname = args
                 if vault_dest is not None:
                     assert staging is not None
-                    _upload_one_vault(
+                    return _upload_one_vault(
                         client,
                         vault_dest,
                         fp,
@@ -2378,15 +2459,17 @@ def upload(
                         Path(staging.name),
                         overall_advance=_advance_overall,
                     )
-                else:
-                    _upload_one(client, fp, pid, fname, progress, overall_advance=_advance_overall)
+                _upload_one(client, fp, pid, fname, progress, overall_advance=_advance_overall)
+                return None
 
             with ThreadPoolExecutor(max_workers=num_workers) as executor:
                 futures = {executor.submit(_do_upload, task): task for task in all_tasks}
                 for fut in as_completed(futures):
                     try:
-                        fut.result()
+                        warning = fut.result()
                         ok += 1
+                        if warning:
+                            warnings.append(warning)
                     except DegooAlreadyExistsError:
                         skipped += 1
                     except Exception as exc:
@@ -2400,9 +2483,22 @@ def upload(
     if errors:
         for msg in errors:
             err_console.print(f"  [red]✗[/red] {_esc(msg)}")
+    if warnings:
+        for msg in warnings:
+            err_console.print(f"  [yellow]⚠[/yellow]  {_esc(msg)}")
 
     if _want_json(output_format):
-        console.print(_json_output({"uploaded": ok, "skipped": skipped, "failed": failed, "errors": errors}))
+        console.print(
+            _json_output(
+                {
+                    "uploaded": ok,
+                    "skipped": skipped,
+                    "failed": failed,
+                    "errors": errors,
+                    "warnings": warnings,
+                }
+            )
+        )
         if failed:
             raise SystemExit(1)
         return
@@ -2823,15 +2919,25 @@ def download(
         # Treat as folder if: Category is a folder type, OR a fresh overlay
         # lookup still shows no download URL (listing URLs are often absent;
         # the raw downloader obtains them from GetOverlay4).
+        # A freshly uploaded file whose download URL has not propagated yet
+        # must not be mistaken for a folder: a real file is a non-folder
+        # category with a non-zero size, whatever its URL state is.
         if client.is_folder(item):
             looks_like_folder = True
         elif item.get("URL"):
             looks_like_folder = False
         else:
             try:
-                looks_like_folder = not client.get_item(item_id).get("URL")
-            except DegooAPIError:
-                looks_like_folder = True
+                size = int(item.get("Size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size > 0:
+                looks_like_folder = False
+            else:
+                try:
+                    looks_like_folder = not client.get_item(item_id).get("URL")
+                except DegooAPIError:
+                    looks_like_folder = True
         if looks_like_folder:
             if not recursive:
                 _err(f"{item_arg} is a folder — use -r / --recursive to download it")
