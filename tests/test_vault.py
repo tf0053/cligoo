@@ -1064,7 +1064,7 @@ def test_upload_registration_mismatch_fails(tmp_path):
     ):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 1, result.output
-    assert "not retrievable" in result.output and "size is 1, expected 42" in result.output
+    assert "not registered" in result.output and "size is 1, expected 42" in result.output
 
 
 def test_share_vault_item_needs_allow_vault():
@@ -1443,7 +1443,7 @@ def test_dedup_verified_skip_and_mismatch(tmp_path):
     ):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 1, result.output
-    assert "not retrievable" in result.output
+    assert "not registered" in result.output
 
 
 def test_all_skipped_reports_counts(tmp_path):
@@ -1542,6 +1542,114 @@ def test_verify_retries_delayed_registration(tmp_path):
         result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
     assert result.exit_code == 0, result.output
     assert attempts["n"] >= 3
+
+
+def test_upload_succeeds_when_url_still_propagating(tmp_path):
+    """A registered entry whose download URL has not propagated is a success.
+
+    The bytes were received (signed-URL POST succeeded) and the registration
+    is confirmed (exact stored name, parent and ciphertext size).  A pending
+    download URL is a publication lag, not a failed upload: the upload must
+    not be reported as an error.
+    """
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    calls: list = []
+
+    def fake_upload(fp, pid="0", **kw):
+        data = Path(fp).read_bytes()
+        calls.append((fp, pid, kw.get("name"), len(data)))
+        return "new-id-11"
+
+    mock = _mock_from_tree(tree, upload=fake_upload, get_user_info=lambda: {"FileSizeLimit": str(10**12)})
+
+    def get_item(item_id):
+        # The fresh entry is registered but has no download URL yet.
+        if str(item_id) == "new-id-11":
+            stored, pid, size = calls[0][2], calls[0][1], calls[0][3]
+            return {
+                "ID": str(item_id),
+                "Name": stored,
+                "ParentID": pid,
+                "Size": str(size),
+                "Category": 0,
+                "URL": "",
+            }
+        return tree.get_item(str(item_id))
+
+    mock.get_item.side_effect = get_item
+    local = tmp_path / "pending.txt"
+    local.write_text("pending url")
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 0, result.output
+    assert "uploaded" in result.output.lower()
+    assert "✗" not in result.output
+    assert "propagating" in result.output.lower()
+
+
+def test_upload_mismatch_fails_without_long_polling(tmp_path):
+    """A registered-but-wrong entry fails immediately instead of polling.
+
+    The entry exists but does not match the upload (different size), so
+    waiting cannot change the outcome — the upload must fail fast rather
+    than burn the whole polling budget.
+    """
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    mock = _mock_from_tree(
+        tree,
+        upload=lambda fp, pid="0", **kw: "new-id-13",
+        get_user_info=lambda: {"FileSizeLimit": str(10**12)},
+    )
+    mock.get_item.side_effect = lambda i: {"ID": str(i), "Size": "1"}
+    local = tmp_path / "mismatch.txt"
+    local.write_bytes(b"0123456789")
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None) as mock_sleep,
+    ):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "not registered" in result.output and "size is 1, expected 42" in result.output
+    # The mismatch is decisive: no long polling loop.
+    assert mock_sleep.call_count <= 1, mock_sleep.call_count
+
+
+def test_upload_fails_when_entry_is_not_registered(tmp_path):
+    """No entry under the target parent is a hard failure, never a warning."""
+    vault = _make_vault()
+    tree = _FakeTree()
+    tree.add("1", "0", "Web", category=2)
+    tree.add("2", "1", "Backups", category=2)
+    tree.add("3", "2", "private", category=2)
+    mock = _mock_from_tree(
+        tree,
+        upload=lambda fp, pid="0", **kw: "new-id-12",
+        get_user_info=lambda: {"FileSizeLimit": str(10**12)},
+    )
+    mock.get_item.side_effect = lambda i: {"ID": str(i), "Size": "1"}
+    local = tmp_path / "missing.txt"
+    local.write_text("never registered")
+    with (
+        patch("cligoo.cli._client", return_value=mock),
+        _patch_vault_registry(VaultRegistry([vault])),
+        patch("cligoo.cli.time.sleep", return_value=None),
+    ):
+        result = _runner().invoke(main, ["upload", str(local), "-t", "/Web/Backups/private"])
+    assert result.exit_code == 1, result.output
+    assert "not registered" in result.output
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

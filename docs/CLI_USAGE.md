@@ -712,10 +712,12 @@ populated from outside. Re-uploads reuse existing logical folders and skip
 existing logical files instead of duplicating; colliding or ambiguous logical
 names are refused before any write (an explicit numeric ID still repairs a
 reported duplicate). Uploads resolve the destination once, verify the
-registered entry (name, parent, size, download URL) with bounded retries, and
-check the account `FileSizeLimit` before staging. Downloads verify every
-transfer before publishing, stage on the destination filesystem, and refuse
-corrupt names, symlink escapes, and unusable destinations; foreign entries are
+registered entry (name, parent, size) with bounded retries, and check the
+account `FileSizeLimit` before staging. A registered entry whose download URL
+has not propagated yet is reported as a warning, not a failure — the bytes
+were received with the upload. Downloads verify every transfer before
+publishing, stage on the destination filesystem, and refuse corrupt names,
+symlink escapes, and unusable destinations; foreign entries are
 restored byte-identical under raw names and reported as such, never decrypted.
 `feed`/`trash`/`shared` show decrypted names where possible (context-free
 guesses are marked, never trusted as membership proof). `share`/`unshare`

@@ -669,17 +669,24 @@ class DegooClient:
         )
         upload_result = data.get("setUploadFile3", "OK")
 
-        # Try to get the file ID from the response
+        # Try to get the file ID from the response.
+        # setUploadFile3 answers with a boolean True on success (verified
+        # live) — that is not an ID, and turning it into one ("True") makes
+        # every later overlay lookup fail with "Request failed!".  Only a
+        # string is a candidate ID; a boolean means the ID has to be
+        # recovered from the parent listing below.
         file_id: Optional[str] = None
-        if upload_result != "OK" and upload_result:
-            file_id = str(upload_result)
+        if isinstance(upload_result, str) and upload_result not in ("OK", "True"):
+            file_id = upload_result
 
-        # If we don't have the ID yet, find the file by listing the parent
+        # If we don't have the ID yet, find the file by listing the parent.
+        # The listing must cover *all* children: limit=1 only returns the
+        # first page entry, which is not necessarily the one just uploaded.
         if not file_id:
             try:
                 # Wait a moment for the file to be registered
                 time.sleep(0.5)
-                items = self.list_dir(parent_id, limit=1)
+                items = self.list_dir(parent_id, limit=None)
                 # Find the file we just uploaded by name
                 for item in items:
                     if item.get("Name") == filename:
@@ -740,7 +747,31 @@ class DegooClient:
         item = self.get_item(item_id)
         url = item.get("URL")
         if not url:
-            raise DegooAPIError(f"Item {item_id} has no download URL (may be a folder)")
+            # A freshly uploaded file can have its download URL still
+            # propagating.  The object exists (it has a non-zero size), so
+            # the URL is worth waiting for instead of failing outright.
+            try:
+                size = int(item.get("Size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            if size <= 0:
+                raise DegooAPIError(f"Item {item_id} has no download URL (may be a folder)")
+            url = ""
+            for attempt in range(12):
+                if attempt > 0:
+                    time.sleep(5)
+                try:
+                    item = self.get_item(item_id)
+                except DegooAPIError:
+                    continue
+                url = item.get("URL") or ""
+                if url:
+                    break
+            if not url:
+                raise DegooAPIError(
+                    f"Item {item_id} is registered but its download URL is still propagating — "
+                    "retry the download in a few minutes"
+                )
 
         filename = name or item.get("Name", f"degoo_{item_id}")
         dest = Path(dest)

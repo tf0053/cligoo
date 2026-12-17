@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Vault uploads no longer fail on a pending download URL.** `setUploadFile3`
+  answers with a boolean `True`, not a file ID, so the upload result was
+  mistaken for an ID and the overlay was queried with `"True"` (the API
+  answers `Request failed!`). The file ID is now recovered from the parent
+  listing, and the registration check (exact stored name, parent, non-folder
+  type and ciphertext size) is separated from retrievability: the bytes were
+  already received when the signed-URL upload succeeded, so a download URL
+  that has not propagated yet is reported as a warning instead of a failed
+  upload. A missing or mismatched registration stays a hard failure.
+  `download` waits for a pending URL instead of treating the entry as a
+  folder, and `upload -o json` now reports `warnings`.
+
 ### Added
 
 - **Transparent per-folder encryption ("vaults")**: a configured Degoo remote
